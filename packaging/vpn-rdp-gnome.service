@@ -1,0 +1,10 @@
+[Unit]
+Description=VPN Remote Desktop session service
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=io.github.vladimirmoushkov.VpnRdpGnome
+ExecStart=/usr/bin/vpn-rdp-gnome serve
+KillMode=mixed
+TimeoutStopSec=25

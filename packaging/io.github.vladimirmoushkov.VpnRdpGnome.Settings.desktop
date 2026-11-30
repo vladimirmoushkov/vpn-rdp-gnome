@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VPN Remote Desktop
+Comment=Configure the VPN and Windows desktop connection
+Exec=/usr/bin/gjs -m /usr/share/gnome-shell/extensions/vpn-rdp-gnome@vladimirmoushkov.github.io/settings-app.js
+Icon=network-vpn
+Terminal=false
+Categories=Network;RemoteAccess;

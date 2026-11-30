@@ -1,0 +1,152 @@
+#!/usr/bin/python3 -I
+"""Update one hostname in the system hosts file after administrator approval."""
+
+import fcntl
+import ipaddress
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+
+HOSTS = Path('/etc/hosts')
+LOCK = '/run/lock/vpn-rdp-gnome-hosts.lock'
+HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.ASCII)
+
+
+def mapping(host, ip):
+    hostname = host.removesuffix('.').lower()
+    if (not 1 <= len(hostname) <= 253
+            or not all(HOST_LABEL.fullmatch(label) for label in hostname.split('.'))
+            or hostname == 'localhost' or hostname.startswith('localhost.')
+            or hostname.endswith('.localhost')):
+        raise ValueError('Enter a valid desktop hostname.')
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError('Enter a hostname separately from the IP address.')
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError as exc:
+        raise ValueError('Enter a valid IPv4 or IPv6 address.') from exc
+    if ('%' in ip or address.is_unspecified or address.is_loopback or address.is_multicast
+            or str(address) == '255.255.255.255'):
+        raise ValueError('Enter a unicast IP address for the desktop.')
+    return hostname, address
+
+
+def upsert(content, hostname, address):
+    result = []
+    found = False
+    for original in content.splitlines(keepends=True):
+        line = original.rstrip('\r\n')
+        newline = original[len(line):]
+        fields, delimiter, comment = line.partition('#')
+        tokens = fields.split()
+        if len(tokens) < 2:
+            result.append(original)
+            continue
+        try:
+            current = ipaddress.ip_address(tokens[0])
+        except ValueError:
+            result.append(original)
+            continue
+        aliases = []
+        for alias in tokens[1:]:
+            if alias.lower().removesuffix('.') != hostname:
+                aliases.append(alias)
+            elif not found and current == address:
+                aliases.append(alias)
+                found = True
+        if aliases == tokens[1:]:
+            result.append(original)
+            continue
+        suffix = delimiter + comment
+        indent = fields[:len(fields) - len(fields.lstrip(' \t'))]
+        if aliases:
+            text = indent + tokens[0] + '\t' + ' '.join(aliases)
+            result.append(text + ('\t' + suffix if suffix else '') + newline)
+        elif suffix:
+            result.append(indent + suffix + newline)
+    updated = ''.join(result)
+    if not found:
+        newline = '\r\n' if '\r\n' in content and '\n' not in content.replace('\r\n', '') else '\n'
+        if updated and not updated.endswith(('\r', '\n')):
+            updated += newline
+        updated += f'{address}\t{hostname}{newline}'
+    return updated
+
+
+def read_hosts(include_attributes=False):
+    fd = os.open(HOSTS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'r', encoding='utf-8', errors='surrogateescape', newline='') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError('/etc/hosts must be a regular root-owned file.')
+        content = source.read()
+        attributes = {name: os.getxattr(source.fileno(), name) for name in os.listxattr(source.fileno())} if include_attributes else {}
+    return content, info, attributes
+
+
+def store_hosts(content, info, attributes):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=HOSTS.parent, prefix='.vpn-rdp-hosts-',
+                                         encoding='utf-8', errors='surrogateescape', newline='', delete=False) as output:
+            temporary = output.name
+            output.write(content)
+            output.flush()
+            os.fchown(output.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(output.fileno(), stat.S_IMODE(info.st_mode))
+            for name, value in attributes.items():
+                os.setxattr(output.fileno(), name, value)
+            os.fsync(output.fileno())
+        current = HOSTS.stat(follow_symlinks=False)
+        if (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_size) != (
+                info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size):
+            raise ValueError('/etc/hosts changed during the update. Save the address again.')
+        os.replace(temporary, HOSTS)
+        temporary = None
+        directory = os.open(HOSTS.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def main(argv):
+    if len(argv) != 3 or argv[0] not in ('check', 'upsert'):
+        raise ValueError('Usage: hosts-helper {check|upsert} HOSTNAME IP')
+    action, host, ip = argv
+    hostname, address = mapping(host, ip)
+    if action == 'check':
+        original, _, _ = read_hosts()
+        return 0 if original == upsert(original, hostname, address) else 3
+    if os.geteuid() != 0:
+        raise ValueError('Administrator authentication is required to update /etc/hosts.')
+    fd = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'wb') as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ValueError('Could not safely lock /etc/hosts.')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        original, info, attributes = read_hosts(include_attributes=True)
+        updated = upsert(original, hostname, address)
+        if updated != original:
+            store_hosts(updated, info, attributes)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

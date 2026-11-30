@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.vladimirmoushkov.VpnRdpGnome
+Exec=/usr/bin/vpn-rdp-gnome serve
+SystemdService=vpn-rdp-gnome.service

@@ -1,0 +1,53 @@
+%global debug_package %{nil}
+
+Name:           vpn-rdp-gnome
+Version:        0.4.1
+Release:        1%{?dist}
+Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
+License:        LicenseRef-Unspecified AND Apache-2.0
+URL:            https://github.com/vladimirmoushkov/vpn-rdp-gnome
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
+Source1:        https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.33.1#/freerdp-3.33.1.tar.gz
+
+BuildRequires:  cargo, gcc, glib2-devel, desktop-file-utils, iproute, patch, python3
+BuildRequires:  tar, gzip
+Requires:       gnome-shell >= 51, gnome-shell < 52, gjs, libadwaita, gtk4
+Requires:       NetworkManager, NetworkManager-openvpn-gnome, freerdp >= 2:3.32.1
+Requires:       libsecret, gnome-keyring, iproute, python3, polkit, systemd
+Requires:       xdg-utils, desktop-file-utils
+
+%description
+Connect a split-tunnel OpenVPN profile and launch one Windows desktop from
+GNOME Shell. Supports GNOME Keyring and Microsoft Entra sign-in.
+
+%prep
+%autosetup
+sh packaging/prepare-entra.sh "%{SOURCE1}" build/freerdp
+
+%build
+cargo build --release --locked
+
+%install
+sh packaging/stage.sh "%{buildroot}" target/release/vpn-rdp-gnome build/freerdp "%{_licensedir}/%{name}"
+
+%check
+cargo test --release --locked
+python3 -B packaging/test_hosts.py
+glib-compile-schemas --strict --dry-run extension/schemas
+desktop-file-validate packaging/*.desktop
+
+%files
+%license %{_licensedir}/%{name}/FreeRDP-LICENSE
+%doc README.md
+%{_bindir}/vpn-rdp-gnome
+%{_prefix}/lib/vpn-rdp-gnome/
+%{_prefix}/lib/systemd/user/vpn-rdp-gnome.service
+%{_datadir}/gnome-shell/extensions/vpn-rdp-gnome@vladimirmoushkov.github.io/
+%{_datadir}/dbus-1/services/io.github.vladimirmoushkov.VpnRdpGnome.service
+%{_datadir}/applications/io.github.vladimirmoushkov.VpnRdpGnome.Settings.desktop
+%{_datadir}/polkit-1/actions/io.github.vladimirmoushkov.VpnRdpGnome.hosts.policy
+%config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
+
+%changelog
+* Mon Nov 30 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.4.1-1
+- Package VPN Remote Desktop for GNOME 51 on Fedora 45.

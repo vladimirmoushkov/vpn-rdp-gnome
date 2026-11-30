@@ -1,0 +1,6 @@
+Upstream-Name: VPN Remote Desktop for GNOME
+Source: https://github.com/vladimirmoushkov/vpn-rdp-gnome
+
+The VPN Remote Desktop for GNOME source has no declared project license.
+The bundled FreeRDP Entra helper is distributed under the Apache License 2.0.
+See FreeRDP-LICENSE for that license.

@@ -1,0 +1,8 @@
+{
+  "uuid": "vpn-rdp-gnome@vladimirmoushkov.github.io",
+  "name": "VPN Remote Desktop",
+  "description": "Connect an OpenVPN split tunnel and open one Windows desktop.",
+  "shell-version": ["51"],
+  "settings-schema": "io.github.vladimirmoushkov.VpnRdpGnome",
+  "version": 5
+}

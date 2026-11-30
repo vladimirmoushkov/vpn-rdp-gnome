@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+export CARGO_TARGET_DIR = $(CURDIR)/debian/build/target
+
+FREERDP_ARCHIVE ?= $(CURDIR)/freerdp-3.33.1.tar.gz
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+	cargo test --release --locked
+	python3 -B packaging/test_hosts.py
+	glib-compile-schemas --strict --dry-run extension/schemas
+	desktop-file-validate packaging/*.desktop
+
+override_dh_auto_install:
+	sh packaging/prepare-entra.sh "$(FREERDP_ARCHIVE)" debian/build/freerdp
+	sh packaging/stage.sh debian/vpn-rdp-gnome "$(CARGO_TARGET_DIR)/release/vpn-rdp-gnome" debian/build/freerdp /usr/share/doc/vpn-rdp-gnome
+
+override_dh_auto_clean:
+	rm -rf debian/build

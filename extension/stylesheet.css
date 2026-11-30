@@ -1,0 +1,17 @@
+.vpn-rdp-window-controls {
+  spacing: 2px;
+  padding: 3px;
+  border: 1px solid rgba(120, 197, 255, 0.42);
+  border-radius: 8px;
+  background-color: rgba(21, 35, 52, 0.94);
+}
+
+.vpn-rdp-window-button {
+  padding: 6px;
+  color: #f3f9ff;
+  border-radius: 5px;
+}
+
+.vpn-rdp-window-button:hover {
+  background-color: rgba(129, 198, 255, 0.25);
+}

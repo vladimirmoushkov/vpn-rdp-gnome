@@ -1,0 +1,21 @@
+Source: vpn-rdp-gnome
+Section: net
+Priority: optional
+Maintainer: VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), cargo, desktop-file-utils,
+ iproute2, libglib2.0-bin, patch, python3
+Standards-Version: 4.7.2
+Homepage: https://github.com/vladimirmoushkov/vpn-rdp-gnome
+Rules-Requires-Root: no
+
+Package: vpn-rdp-gnome
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ gnome-shell (>= 51), gnome-shell (<< 52), gjs,
+ gir1.2-adw-1, gir1.2-gtk-4.0, gir1.2-nm-1.0,
+ network-manager, network-manager-openvpn-gnome,
+ freerdp-sdl (>= 3.32.1), gnome-keyring, libsecret-tools,
+ iproute2, python3, pkexec, systemd, xdg-utils, desktop-file-utils
+Description: GNOME OpenVPN split tunnel and FreeRDP launcher
+ Connect a split-tunnel OpenVPN profile and launch one Windows desktop from
+ GNOME Shell. Supports GNOME Keyring and Microsoft Entra sign-in.

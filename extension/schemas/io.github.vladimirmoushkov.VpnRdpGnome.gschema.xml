@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="io.github.vladimirmoushkov.VpnRdpGnome" path="/io/github/vladimirmoushkov/vpn-rdp-gnome/">
+    <key name="profile" type="s"><default>''</default></key>
+    <key name="routes" type="s"><default>''</default></key>
+    <key name="vpn-user" type="s"><default>''</default></key>
+    <key name="host" type="s"><default>''</default></key>
+    <key name="desktop-ip" type="s"><default>''</default></key>
+    <key name="address-saved" type="b"><default>false</default></key>
+    <key name="port" type="u"><default>3389</default><range min="1" max="65535"/></key>
+    <key name="rdp-user" type="s"><default>''</default></key>
+    <key name="auth" type="s"><default>'classic'</default><choices><choice value="classic"/><choice value="entra"/></choices></key>
+    <key name="use-keyring" type="b"><default>false</default></key>
+    <key name="start-with-session" type="b"><default>false</default></key>
+    <key name="recover-vpn" type="b"><default>false</default></key>
+    <key name="review-certificate" type="b"><default>false</default></key>
+    <key name="fullscreen" type="b"><default>false</default></key>
+    <key name="multimon" type="b"><default>false</default></key>
+    <key name="clipboard" type="b"><default>false</default></key>
+    <key name="security-keys" type="b"><default>false</default></key>
+    <key name="window-glow" type="b"><default>true</default></key>
+    <key name="fullscreen-glow" type="b"><default>true</default></key>
+    <key name="fullscreen-controls" type="b"><default>true</default></key>
+    <key name="controls-edge" type="s"><default>'top'</default><choices><choice value="top"/><choice value="left"/><choice value="right"/></choices></key>
+    <key name="controls-offset" type="d"><default>0.5</default><range min="0.0" max="1.0"/></key>
+    <key name="rdp-toggle-fullscreen" type="as"><default>['&lt;Ctrl&gt;&lt;Shift&gt;f']</default></key>
+    <key name="rdp-minimize" type="as"><default>['&lt;Ctrl&gt;&lt;Shift&gt;n']</default></key>
+  </schema>
+</schemalist>

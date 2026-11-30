@@ -1,0 +1,14 @@
+/target/
+/debian/.debhelper/
+/debian/build/
+/debian/vpn-rdp-gnome/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.substvars
+/freerdp-3.33.1.tar.gz
+*.ovpn
+*.rdp
+*.pem
+*.key
+*.p12
+*.nmconnection

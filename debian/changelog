@@ -1,0 +1,5 @@
+vpn-rdp-gnome (0.4.1-1~ubuntu26.10) stonking; urgency=medium
+
+  * Package VPN Remote Desktop for GNOME 51 on Ubuntu 26.10.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Mon, 30 Nov 2026 07:00:00 +0200

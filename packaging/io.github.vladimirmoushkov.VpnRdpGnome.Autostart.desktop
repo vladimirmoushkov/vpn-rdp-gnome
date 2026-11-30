@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=VPN Remote Desktop session startup
+Exec=/usr/bin/gjs -m /usr/share/gnome-shell/extensions/vpn-rdp-gnome@vladimirmoushkov.github.io/autostart.js
+OnlyShowIn=GNOME;
+NoDisplay=true
+Terminal=false

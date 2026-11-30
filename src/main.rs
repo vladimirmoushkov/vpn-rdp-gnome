@@ -1,0 +1,386 @@
+mod keyring;
+mod network;
+mod profile;
+mod service;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ipnet::IpNet;
+use network::{active_tunnel, default_routes, find_destination, nmcli, read, verify_path};
+use profile::Profile;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(version, about = "Check an OpenVPN path to one Remote Desktop target")]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Check Linux dependencies and FreeRDP capabilities locally.
+    Doctor,
+    /// Run the GNOME extension's per-user session service.
+    Serve,
+    /// Manage private credentials in GNOME Keyring.
+    Keyring {
+        #[command(subcommand)]
+        action: keyring::Action,
+    },
+    /// Validate an original .ovpn with the NetworkManager importer, without connecting.
+    ImportCheck(ImportArgs),
+    /// Sign in once using a temporary split-tunnel profile and check the RDP TCP port.
+    VpnCheck {
+        #[command(flatten)]
+        import: ImportArgs,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 3389, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+        /// Prompt for the VPN password in the current terminal.
+        #[arg(long)]
+        terminal: bool,
+        /// Also start FreeRDP after the VPN route and port pass.
+        #[arg(long, requires = "rdp_user")]
+        rdp_auth: Option<RdpAuth>,
+        /// RDP username or Entra UPN. FreeRDP handles interactive authentication.
+        #[arg(long, requires = "rdp_auth")]
+        rdp_user: Option<String>,
+        /// Show a native prompt for an untrusted server certificate.
+        #[arg(long, requires = "rdp_auth")]
+        review_certificate: bool,
+    },
+}
+
+#[derive(Args)]
+struct ImportArgs {
+    #[arg(long, value_name = "FILE")]
+    profile: PathBuf,
+    /// Explicit destination prefix to route through the VPN. Repeat as needed.
+    #[arg(long, required = true, value_name = "CIDR")]
+    allow_route: Vec<IpNet>,
+    /// OpenVPN username, when required by the profile.
+    #[arg(long)]
+    vpn_user: Option<String>,
+}
+
+impl ImportArgs {
+    fn prepare(&self, runtime: Option<&std::path::Path>) -> Result<Profile> {
+        Profile::prepare(
+            &self.profile,
+            &self.allow_route,
+            self.vpn_user.as_deref(),
+            runtime,
+        )
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RdpAuth {
+    Classic,
+    Entra,
+}
+
+const FREERDP_CLIENTS: &[&str] = &["sdl-freerdp3", "sdl-freerdp", "xfreerdp3", "xfreerdp"];
+const ENTRA_HELPERS: &[&str] = &[
+    "WITH_XDG_AAD_AUTH_HELPER",
+    "WITH_WEBVIEW_AAD_AUTH_HELPER",
+    "WITH_QT_AAD_AUTH_HELPER",
+];
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_for_sign_in(mut child: Child, cancelled: impl Fn() -> bool) -> Result<ExitStatus> {
+    loop {
+        if cancelled() {
+            stop(&mut child);
+            bail!("VPN sign-in cancelled");
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn freerdp() -> Result<(&'static str, String, String)> {
+    for &client in FREERDP_CLIENTS {
+        if let Ok(version) = read(Command::new(client).arg("/version")) {
+            let config = read(Command::new(client).arg("/buildconfig"))?;
+            return Ok((client, version.trim().to_owned(), config));
+        }
+    }
+    bail!("Install a FreeRDP 3 SDL or X11 client");
+}
+
+fn feature(config: &str, name: &str) -> bool {
+    config.split_whitespace().any(|token| {
+        token
+            .split_once('=')
+            .is_some_and(|(key, value)| key == name && matches!(value, "ON" | "1"))
+    })
+}
+
+fn entra_helper() -> Option<PathBuf> {
+    let local = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/libexec/freerdp/freerdp-xdg-aad-helper"));
+    [PathBuf::from(
+        "/usr/lib/vpn-rdp-gnome/freerdp-xdg-aad-helper",
+    )]
+    .into_iter()
+    .chain(local)
+    .find(|path| {
+        path.is_file()
+            && path
+                .metadata()
+                .is_ok_and(|meta| meta.permissions().mode() & 0o122 == 0o100)
+    })
+}
+
+fn doctor() -> Result<()> {
+    let nm = read(nmcli().args(["-t", "-f", "RUNNING", "general"]))?;
+    ensure!(nm.trim() == "running", "NetworkManager is unavailable");
+    println!("NetworkManager: reachable");
+    println!("{}", read(Command::new("gjs").arg("--version"))?.trim());
+    println!(
+        "IPv4/IPv6 default-route snapshot: {} routes",
+        default_routes()?.len()
+    );
+    let (client, version, config) = freerdp()?;
+    println!("{client}: {version}");
+    for name in ["WITH_WAYLAND", "WITH_AAD"]
+        .into_iter()
+        .chain(ENTRA_HELPERS.iter().copied())
+    {
+        println!(
+            "  {name}: {}",
+            if feature(&config, name) {
+                "enabled"
+            } else {
+                "unavailable"
+            }
+        );
+    }
+    if entra_helper().is_some() {
+        println!("  External Entra browser helper: available");
+    }
+    Ok(())
+}
+
+fn rdp_command(
+    host: &str,
+    target: SocketAddr,
+    auth: RdpAuth,
+    user: &str,
+    review_certificate: bool,
+) -> Result<Command> {
+    ensure!(valid_host(host), "Enter an RDP hostname or IP address");
+    let (client, _, config) = freerdp()?;
+    let mut command = Command::new(client);
+    let security = match auth {
+        RdpAuth::Classic => "nla",
+        RdpAuth::Entra => {
+            ensure!(
+                host.parse::<IpAddr>().is_err(),
+                "Entra RDP requires the registered hostname"
+            );
+            let external = entra_helper();
+            ensure!(
+                feature(&config, "WITH_AAD")
+                    && (external.is_some()
+                        || ENTRA_HELPERS.iter().any(|helper| feature(&config, helper))),
+                "FreeRDP needs an Entra browser helper"
+            );
+            if let Some(helper) = external {
+                command.arg(format!("/azure:auth-helper:{}", helper.display()));
+            }
+            "aad"
+        }
+    };
+    command.args([
+        format!("/v:{target}"),
+        format!("/server-name:{host}"),
+        format!("/u:{user}"),
+        format!("/sec:{security}"),
+        if review_certificate {
+            format!("/cert:name:{host}")
+        } else {
+            format!("/cert:deny,name:{host}")
+        },
+        "/proxy:ignore".into(),
+        "-auto-reconnect".into(),
+        "-clipboard".into(),
+    ]);
+    Ok(command)
+}
+
+fn valid_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)))
+}
+
+fn launch_rdp(
+    host: &str,
+    target: SocketAddr,
+    auth: RdpAuth,
+    user: &str,
+    review_certificate: bool,
+    profile: &Profile,
+    tunnel: &str,
+) -> Result<()> {
+    verify_path(target, tunnel)?;
+    let mut child = rdp_command(host, target, auth, user, review_certificate)?
+        .spawn()
+        .context("Could not start FreeRDP")?;
+    loop {
+        if CANCELLED.load(Ordering::Relaxed) {
+            stop(&mut child);
+            bail!("RDP check cancelled");
+        }
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "FreeRDP exited with {status}");
+            return Ok(());
+        }
+        let path = active_tunnel(&profile.uuid).and_then(|current| {
+            ensure!(current == tunnel, "The active tunnel changed");
+            verify_path(target, tunnel)
+        });
+        if let Err(error) = path {
+            stop(&mut child);
+            return Err(error).context("Closed FreeRDP after the VPN path changed");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn vpn_check(
+    import: ImportArgs,
+    host: &str,
+    port: u16,
+    terminal: bool,
+    rdp: Option<(RdpAuth, &str, bool)>,
+) -> Result<()> {
+    ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed))?;
+    let baseline = default_routes()?;
+    let runtime = runtime_dir()?;
+    let profile = import.prepare(Some(&runtime))?;
+    profile.import(true)?;
+
+    let result = (|| {
+        let mut cmd = nmcli();
+        if terminal {
+            cmd.arg("--ask");
+        }
+        ensure!(!CANCELLED.load(Ordering::Relaxed), "VPN sign-in cancelled");
+        let child = cmd
+            .args(["--wait", "90", "connection", "up", "uuid", &profile.uuid])
+            .spawn()
+            .context("Could not request VPN sign-in")?;
+        let status = wait_for_sign_in(child, || CANCELLED.load(Ordering::Relaxed))?;
+        ensure!(
+            default_routes()? == baseline,
+            "Taking down the test VPN because a default route changed"
+        );
+        ensure!(status.success(), "VPN sign-in did not complete ({status})");
+        let tunnel = active_tunnel(&profile.uuid)?;
+        println!("VPN active on {tunnel}. IPv4 and IPv6 default routes match the baseline.");
+        let target = find_destination(host, port, &import.allow_route, &tunnel)?;
+        println!("RDP TCP port {target} responded through {tunnel}.");
+        if let Some((auth, user, review_certificate)) = rdp {
+            launch_rdp(
+                host,
+                target,
+                auth,
+                user,
+                review_certificate,
+                &profile,
+                &tunnel,
+            )?;
+        }
+        Ok(())
+    })();
+
+    let _ = nmcli()
+        .args(["--wait", "10", "connection", "down", "uuid", &profile.uuid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let cleanup = read(nmcli().args([
+        "--wait",
+        "10",
+        "connection",
+        "delete",
+        "uuid",
+        &profile.uuid,
+    ]));
+    if let Err(error) = cleanup {
+        eprintln!(
+            "Could not remove the temporary VPN profile {}: {error}",
+            profile.uuid
+        );
+        result?;
+        return Err(error);
+    }
+    ensure!(
+        default_routes()? == baseline,
+        "Default routes differ from the baseline after cleanup"
+    );
+    result
+}
+
+fn runtime_dir() -> Result<PathBuf> {
+    let runtime = std::env::var_os("VPN_RDP_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
+        .map(PathBuf::from)
+        .context("VPN sign-in requires a shared user runtime directory")?;
+    ensure!(
+        runtime.is_absolute(),
+        "The VPN runtime directory must be absolute"
+    );
+    Ok(runtime)
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Action::Doctor => doctor(),
+        Action::Serve => service::serve(),
+        Action::Keyring { action } => keyring::run(action),
+        Action::ImportCheck(import) => {
+            import.prepare(None)?.import(false)?;
+            println!("Original profile accepted. VPN routes limited to the supplied prefixes.");
+            Ok(())
+        }
+        Action::VpnCheck {
+            import,
+            host,
+            port,
+            terminal,
+            rdp_auth,
+            rdp_user,
+            review_certificate,
+        } => vpn_check(
+            import,
+            &host,
+            port,
+            terminal,
+            rdp_auth
+                .zip(rdp_user.as_deref())
+                .map(|(auth, user)| (auth, user, review_certificate)),
+        ),
+    }
+}
