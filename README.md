@@ -4,18 +4,17 @@ A GNOME 51 top-bar extension and Rust user service for connecting one OpenVPN sp
 
 ## Install
 
-Download the x86-64 package for your distribution from [GitHub Releases](https://github.com/vladimirmoushkov/vpn-rdp-gnome/releases). The packages require GNOME Shell 51 and install SDL FreeRDP, NetworkManager OpenVPN, GJS, and GNOME Keyring as dependencies.
+Download the x86-64 package for your distribution from [GitHub Releases](https://github.com/vladimirmoushkov/vpn-rdp-gnome/releases). It requires GNOME Shell 51 and FreeRDP 3.33.1 or later in the FreeRDP 3 series. That minimum includes upstream fixes for certificate identity checks and the WebAuthn channel. [Certificate advisory](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-jq25-3374-4262) · [WebAuthn advisory](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-52rf-pppx-qm55)
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.4.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.4.2-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.4.1-1.fc45.x86_64.rpm
-
-# Ubuntu Desktop 26.10 with the Universe archive enabled
-sudo apt install ./vpn-rdp-gnome_0.4.1-1.ubuntu26.10_amd64.deb
+sudo dnf install ./vpn-rdp-gnome-0.4.2-1.fc45.x86_64.rpm
 ```
+
+The Ubuntu package is on hold until Ubuntu 26.10 provides a FreeRDP build that meets the minimum.
 
 From a GNOME terminal, enable the extension:
 
@@ -28,11 +27,11 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 ## Connect
 
 1. In **General**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
-2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. Under **VPN sign-in**, enter the TOTP enrollment seed and the regular VPN password in the two masked rows. Select **Save** beside each. The seed may be Base32 or use a `hex:` prefix. Match the enrollment algorithm and period. The default is SHA-1 with a 30-second period. Keep **Use saved VPN credentials** on for automatic sign-in.
+2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. For work accounts, leave **Use saved VPN credentials** off and enter the current code from a separate authenticator at sign-in. If your administrator permits unattended VPN sign-in, save the password and TOTP seed under **VPN sign-in** and enable **Use saved VPN credentials**. The seed accepts Base32 or a `hex:` prefix. Match the enrollment algorithm and period.
 3. In **Remote Desktop**, choose **Classic Windows** or **Microsoft Entra**, then enter the port and username. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
 4. On **General** or in the top-bar menu, choose **Connect VPN**. When the VPN is up and the Windows PC is available, choose **Connect RDP** and confirm. For Entra, finish sign-in in your browser when requested and let it return control to FreeRDP.
 
-The password and TOTP seed are stored separately in GNOME Keyring for the selected profile. Each VPN attempt generates a fresh six-digit code and sends `password + code` to NetworkManager through a private pipe. For a saved seed with an unsaved password, the app opens its own password prompt. With the Keyring option off or the seed unavailable, use the normal NetworkManager prompt and enter the password and current authenticator code together. **Remove** deletes only the corresponding Keyring entry.
+With the Keyring option off or the seed unavailable, enter the password and current authenticator code together in the NetworkManager prompt. If both are saved in GNOME Keyring, software running as your account can gain access to both factors. The app generates a fresh six-digit code for each attempt and passes the combined password to NetworkManager through a private pipe. A saved seed with an unsaved password uses the app's password prompt. Use **Remove** beside a saved credential to delete it.
 
 The original profile is staged privately and imported through NetworkManager. NetworkManager maintains a separate route for the OpenVPN transport endpoint. The app derives `/32` or `/128` tunnel routes from the desktop address, ignores VPN-pushed routes and DNS, checks IPv4 and IPv6 default routes, and verifies TCP reachability through the tunnel before launching FreeRDP. Closing RDP leaves the VPN connected. Disconnecting the VPN or losing its route closes the FreeRDP client launched by the app.
 

@@ -1,12 +1,12 @@
 # Local Arch Linux / CachyOS package for the VPN Remote Desktop extension.
 pkgname=vpn-rdp-gnome
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc='GNOME OpenVPN split-tunnel and FreeRDP launcher with GNOME Keyring integration'
 arch=('x86_64' 'aarch64')
 license=('LicenseRef-Unspecified' 'Apache-2.0')
 depends=('gnome-shell' 'gjs' 'libadwaita' 'glib2' 'libsecret' 'gnome-keyring'
-         'networkmanager' 'networkmanager-openvpn' 'iproute2' 'freerdp' 'python' 'polkit' 'xdg-utils' 'desktop-file-utils')
+         'networkmanager' 'networkmanager-openvpn' 'iproute2' 'freerdp>=2:3.33.1' 'python' 'polkit' 'xdg-utils' 'desktop-file-utils')
 makedepends=('cargo')
 options=('!debug' '!lto')
 _freerdp_version=3.33.1
@@ -19,11 +19,11 @@ prepare() {
 }
 
 build() {
-    cargo build --release --locked --manifest-path "$startdir/Cargo.toml" --target-dir "$srcdir/rust-target"
+    sh "$startdir/packaging/cargo.sh" build --release --locked --manifest-path "$startdir/Cargo.toml" --target-dir "$srcdir/rust-target"
 }
 
 check() {
-    cargo test --release --locked --manifest-path "$startdir/Cargo.toml" --target-dir "$srcdir/rust-target"
+    sh "$startdir/packaging/cargo.sh" test --release --locked --manifest-path "$startdir/Cargo.toml" --target-dir "$srcdir/rust-target"
     python -B "$startdir/packaging/test_hosts.py"
     glib-compile-schemas --strict --dry-run "$startdir/extension/schemas"
     desktop-file-validate "$startdir/packaging/io.github.vladimirmoushkov.VpnRdpGnome.Settings.desktop"

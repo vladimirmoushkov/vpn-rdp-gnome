@@ -14,7 +14,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
  gnome-shell (>= 51), gnome-shell (<< 52), gjs,
  gir1.2-adw-1, gir1.2-gtk-4.0, gir1.2-nm-1.0,
  network-manager, network-manager-openvpn-gnome,
- freerdp-sdl (>= 3.32.1), gnome-keyring, libsecret-tools,
+ freerdp-sdl (>= 3.33.1), gnome-keyring, libsecret-tools,
  iproute2, python3, pkexec, systemd, xdg-utils, desktop-file-utils
 Description: GNOME OpenVPN split tunnel and FreeRDP launcher
  Connect a split-tunnel OpenVPN profile and launch one Windows desktop from

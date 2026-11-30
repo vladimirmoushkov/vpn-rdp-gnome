@@ -1,3 +1,9 @@
+vpn-rdp-gnome (0.4.2-1~ubuntu26.10) stonking; urgency=high
+
+  * Require FreeRDP 3.33.1 or newer and remap Rust build paths.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Mon, 30 Nov 2026 09:00:00 +0200
+
 vpn-rdp-gnome (0.4.1-1~ubuntu26.10) stonking; urgency=medium
 
   * Package VPN Remote Desktop for GNOME 51 on Ubuntu 26.10.

@@ -117,11 +117,44 @@ fn wait_for_sign_in(mut child: Child, cancelled: impl Fn() -> bool) -> Result<Ex
 fn freerdp() -> Result<(&'static str, String, String)> {
     for &client in FREERDP_CLIENTS {
         if let Ok(version) = read(Command::new(client).arg("/version")) {
+            if !supported_freerdp(&version) {
+                continue;
+            }
             let config = read(Command::new(client).arg("/buildconfig"))?;
             return Ok((client, version.trim().to_owned(), config));
         }
     }
-    bail!("Install a FreeRDP 3 SDL or X11 client");
+    bail!("Install FreeRDP 3.33.1 or newer before opening Remote Desktop");
+}
+
+fn supported_freerdp(output: &str) -> bool {
+    let release = output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("This is FreeRDP version ")?
+            .split_whitespace()
+            .next()
+    });
+    let Some(release) = release else { return false };
+    let components = release
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>();
+    matches!(components.as_deref(), Ok([3, minor, patch]) if (*minor, *patch) >= (33, 1))
+}
+
+#[cfg(test)]
+#[test]
+fn only_patched_stable_freerdp_3_is_supported() {
+    for version in ["3.32.1", "3.32.2", "3.33.0", "3.33.1-dev", "3.33", "4.0.0"] {
+        assert!(!supported_freerdp(&format!(
+            "This is FreeRDP version {version}"
+        )));
+    }
+    for version in ["3.33.1", "3.33.2", "3.34.0"] {
+        assert!(supported_freerdp(&format!(
+            "This is FreeRDP version {version} (revision)\n"
+        )));
+    }
 }
 
 fn feature(config: &str, name: &str) -> bool {

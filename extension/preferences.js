@@ -271,7 +271,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
     const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in',
-        description: 'Save the password and TOTP seed once. VPN Remote Desktop generates and appends a fresh six-digit code when connecting.'});
+        description: 'For work accounts, use a separate authenticator and enter its code at sign-in. Saving both the password and TOTP seed allows unattended sign-in from this account.'});
     vpn.add(connection);
     vpn.add(keyring);
     window.add(vpn);

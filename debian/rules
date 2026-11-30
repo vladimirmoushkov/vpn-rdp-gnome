@@ -7,10 +7,10 @@ FREERDP_ARCHIVE ?= $(CURDIR)/freerdp-3.33.1.tar.gz
 	dh $@
 
 override_dh_auto_build:
-	cargo build --release --locked
+	sh packaging/cargo.sh build --release --locked
 
 override_dh_auto_test:
-	cargo test --release --locked
+	sh packaging/cargo.sh test --release --locked
 	python3 -B packaging/test_hosts.py
 	glib-compile-schemas --strict --dry-run extension/schemas
 	desktop-file-validate packaging/*.desktop

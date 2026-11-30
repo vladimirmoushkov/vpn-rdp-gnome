@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.4.1
+Version:        0.4.2
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -12,7 +12,7 @@ Source1:        https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.3
 BuildRequires:  cargo, gcc, glib2-devel, desktop-file-utils, iproute, patch, python3
 BuildRequires:  tar, gzip
 Requires:       gnome-shell >= 51, gnome-shell < 52, gjs, libadwaita, gtk4
-Requires:       NetworkManager, NetworkManager-openvpn-gnome, freerdp >= 2:3.32.1
+Requires:       NetworkManager, NetworkManager-openvpn-gnome, freerdp >= 2:3.33.1
 Requires:       libsecret, gnome-keyring, iproute, python3, polkit, systemd
 Requires:       xdg-utils, desktop-file-utils
 
@@ -25,13 +25,13 @@ GNOME Shell. Supports GNOME Keyring and Microsoft Entra sign-in.
 sh packaging/prepare-entra.sh "%{SOURCE1}" build/freerdp
 
 %build
-cargo build --release --locked
+sh packaging/cargo.sh build --release --locked
 
 %install
 sh packaging/stage.sh "%{buildroot}" target/release/vpn-rdp-gnome build/freerdp "%{_licensedir}/%{name}"
 
 %check
-cargo test --release --locked
+sh packaging/cargo.sh test --release --locked
 python3 -B packaging/test_hosts.py
 glib-compile-schemas --strict --dry-run extension/schemas
 desktop-file-validate packaging/*.desktop
@@ -49,5 +49,8 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Mon Nov 30 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.4.2-1
+- Require a patched FreeRDP client and remap Rust build paths.
+
 * Mon Nov 30 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.4.1-1
 - Package VPN Remote Desktop for GNOME 51 on Fedora 45.
