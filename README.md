@@ -14,7 +14,7 @@ sudo pacman -U ./vpn-rdp-gnome-0.4.1-1-x86_64.pkg.tar.zst
 sudo dnf install ./vpn-rdp-gnome-0.4.1-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with the Universe archive enabled
-sudo apt install ./vpn-rdp-gnome_0.4.1-1~ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.4.1-1.ubuntu26.10_amd64.deb
 ```
 
 From a GNOME terminal, enable the extension:
