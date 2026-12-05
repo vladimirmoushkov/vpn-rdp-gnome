@@ -40,6 +40,8 @@ struct Settings {
     #[serde(default = "resume_by_default")]
     resume_vpn: bool,
     review_certificate: bool,
+    #[serde(default)]
+    open_fullscreen: bool,
     multimon: bool,
     clipboard: bool,
     security_keys: bool,
@@ -136,6 +138,7 @@ struct State {
     rdp: &'static str,
     message: String,
     window_pid: u32,
+    entra_webview: Option<crate::rdp_ui::EntraWebview>,
 }
 
 impl Default for State {
@@ -146,6 +149,7 @@ impl Default for State {
             rdp: "closed",
             message: String::new(),
             window_pid: 0,
+            entra_webview: None,
         }
     }
 }
@@ -156,7 +160,7 @@ struct Session {
 }
 
 enum DesktopAction {
-    Open(Instant),
+    Open(Instant, Option<bool>),
     Close,
 }
 
@@ -231,11 +235,15 @@ impl Manager {
     }
 
     fn set_entra_session_reuse(&self, enabled: bool) {
-        if let Some(session) = &self.status.lock().unwrap().session {
+        let mut state = self.status.lock().unwrap();
+        if let Some(session) = &state.session {
             session
                 .intent
                 .reuse_entra_session
                 .store(enabled, Ordering::Relaxed);
+        }
+        if !enabled && state.rdp != "opening" {
+            state.entra_webview = None;
         }
     }
 
@@ -249,7 +257,11 @@ impl Manager {
     }
 
     fn open_desktop(&self) -> zbus::fdo::Result<()> {
-        self.desktop_action(DesktopAction::Open(Instant::now()))
+        self.desktop_action(DesktopAction::Open(Instant::now(), None))
+    }
+
+    fn open_desktop_in_mode(&self, fullscreen: bool) -> zbus::fdo::Result<()> {
+        self.desktop_action(DesktopAction::Open(Instant::now(), Some(fullscreen)))
     }
 
     fn close_desktop(&self) -> zbus::fdo::Result<()> {
@@ -315,7 +327,7 @@ impl Manager {
         if let Some(session) = &state.session
             && state.vpn == "connected"
         {
-            let opening = matches!(action, DesktopAction::Open(_));
+            let opening = matches!(action, DesktopAction::Open(..));
             if opening && session.intent.sleeping.load(Ordering::SeqCst) {
                 return Err(zbus::fdo::Error::Failed(
                     "Wait for the VPN to resume".into(),
@@ -365,10 +377,13 @@ pub fn serve() -> Result<()> {
     }
     loop {
         {
-            let state = status.lock().unwrap();
+            let mut state = status.lock().unwrap();
             match &state.session {
                 Some(session) => session.intent.cancelled.store(true, Ordering::Relaxed),
-                None => return Ok(()),
+                None => {
+                    state.entra_webview = None;
+                    return Ok(());
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -419,6 +434,7 @@ impl Drop for Registered {
 struct RemoteDesktop {
     child: Child,
     target: SocketAddr,
+    options: DesktopOptions,
     stage: DesktopStage,
     events: mpsc::Receiver<DesktopEvent>,
     ready: bool,
@@ -435,6 +451,33 @@ enum DesktopStage {
     Connect,
     ReviewCertificate,
     ConnectAfterReview,
+}
+
+#[derive(Clone)]
+struct DesktopOptions {
+    fullscreen: bool,
+    reuse_entra_session: bool,
+    entra_socket: Option<PathBuf>,
+}
+
+impl DesktopOptions {
+    fn new(
+        settings: &Settings,
+        intent: &VpnIntent,
+        status: &Mutex<State>,
+        fullscreen: bool,
+    ) -> Self {
+        let reuse_entra_session =
+            matches!(settings.auth, RdpAuth::Entra) && intent.reuse_entra_session();
+        let entra_socket = reuse_entra_session
+            .then(|| crate::rdp_ui::EntraWebview::socket(&mut status.lock().unwrap().entra_webview))
+            .flatten();
+        Self {
+            fullscreen,
+            reuse_entra_session,
+            entra_socket,
+        }
+    }
 }
 
 enum DesktopEvent {
@@ -468,7 +511,9 @@ impl RemoteDesktop {
                 Some(DesktopEvent::SignInProgress(message)) if !self.ready => {
                     notify(status, message);
                 }
-                Some(DesktopEvent::SignInFailed(message)) if !self.ready => {
+                Some(DesktopEvent::SignInFailed(message))
+                    if !self.ready && self.sign_in_failure.is_none() =>
+                {
                     self.sign_in_failure = Some(message);
                     notify(status, message);
                 }
@@ -608,7 +653,10 @@ fn run_session(
                 && let Some(session) = &state.session
                 && session
                     .commands
-                    .send(DesktopAction::Open(Instant::now()))
+                    .send(DesktopAction::Open(
+                        Instant::now(),
+                        Some(settings.open_fullscreen),
+                    ))
                     .is_ok()
             {
                 state.rdp = "opening";
@@ -817,6 +865,7 @@ fn watch_vpn(
                         && !intent.sleeping.load(Ordering::SeqCst)
                         && !intent.woke.load(Ordering::SeqCst)
                     {
+                        let options = client.options.clone();
                         desktop = None;
                         match open_desktop(
                             settings,
@@ -824,7 +873,7 @@ fn watch_vpn(
                             target,
                             &vpn.interface,
                             stage,
-                            intent.reuse_entra_session(),
+                            options,
                         ) {
                             Ok(client) => {
                                 notify(status, desktop_start_message(settings, stage));
@@ -844,7 +893,9 @@ fn watch_vpn(
             }
         }
         match receiver.recv_timeout(Duration::from_secs(1)) {
-            Ok(DesktopAction::Open(requested)) if desktop.is_none() && !intent.cancelled() => {
+            Ok(DesktopAction::Open(requested, fullscreen))
+                if desktop.is_none() && !intent.cancelled() =>
+            {
                 // Each manual click authorizes one immediate attempt, on this live tunnel only.
                 let result = (|| {
                     ensure!(
@@ -866,7 +917,12 @@ fn watch_vpn(
                         target,
                         &vpn.interface,
                         DesktopStage::Connect,
-                        intent.reuse_entra_session(),
+                        DesktopOptions::new(
+                            settings,
+                            intent,
+                            status,
+                            fullscreen.unwrap_or(settings.open_fullscreen),
+                        ),
                     )
                 })();
                 match result {
@@ -877,7 +933,7 @@ fn watch_vpn(
                     Err(error) => set_desktop(status, "closed", error.to_string()),
                 }
             }
-            Ok(DesktopAction::Open(_)) => (),
+            Ok(DesktopAction::Open(..)) => (),
             Ok(DesktopAction::Close) => {
                 desktop = None;
                 set_desktop(
@@ -916,7 +972,7 @@ fn open_desktop(
     target: SocketAddr,
     tunnel: &str,
     stage: DesktopStage,
-    reuse_entra_session: bool,
+    options: DesktopOptions,
 ) -> Result<RemoteDesktop> {
     ensure!(
         !settings.rdp_user.is_empty(),
@@ -944,8 +1000,18 @@ fn open_desktop(
         if matches!(settings.auth, RdpAuth::Entra) {
             command.env(
                 "VPN_RDP_ENTRA_REUSE_SESSION",
-                if reuse_entra_session { "1" } else { "0" },
+                if options.reuse_entra_session {
+                    "1"
+                } else {
+                    "0"
+                },
             );
+            if let Some(socket) = &options.entra_socket {
+                command.env("VPN_RDP_ENTRA_SOCKET", socket);
+            }
+        }
+        if options.fullscreen {
+            command.arg("/f");
         }
         if settings.multimon {
             command.arg("/multimon");
@@ -1023,6 +1089,7 @@ fn open_desktop(
     Ok(RemoteDesktop {
         child,
         target,
+        options,
         stage,
         events,
         ready: false,

@@ -26,7 +26,7 @@ export default class VpnRdpGnome extends Extension {
         this._disconnect = menu.addAction('Disconnect VPN', () => this._call('Disconnect'));
         this._open = menu.addAction('Connect RDP', () => {
             if (this._vpn === 'connected')
-                this._call('OpenDesktop');
+                this._call('OpenDesktopInMode', new GLib.Variant('(b)', [this._settings.get_boolean('fullscreen')]));
             else
                 this._connectVpn('ConnectAndOpenDesktop');
         });

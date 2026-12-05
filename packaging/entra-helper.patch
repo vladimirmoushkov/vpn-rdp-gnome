@@ -59,7 +59,7 @@
              restored.append((key, value))
      new_query = urllib.parse.urlencode(restored)
      return urllib.parse.urlunparse(parsed._replace(query=new_query))
-@@ -192,6 +192,79 @@
+@@ -192,6 +192,130 @@
          self.cancelled = threading.Event()
 
 
@@ -108,7 +108,53 @@
 +        return None
 +    identity = json.dumps([parts.netloc.lower(), parts.path, hint.casefold(), original.get("client_id")])
 +    profile = os.path.join(data_home, "vpn-rdp-gnome", "entra", hashlib.sha256(identity.encode()).hexdigest())
-+    return profile, "prompt" not in original and os.path.isfile(os.path.join(profile, "cookies.sqlite"))
++    known_session = (os.environ.get("VPN_RDP_ENTRA_SOCKET")
++                     or os.path.isfile(os.path.join(profile, "cookies.sqlite")))
++    return profile, "prompt" not in original and bool(known_session)
++
++
++def run_webview_session(request: dict, state: NavigateState, deadline: float):
++    endpoint = os.environ.get("VPN_RDP_ENTRA_SOCKET")
++    if not endpoint:
++        return None
++
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
++        conn.settimeout(0.25)
++        startup_deadline = min(deadline, time.monotonic() + 2.0)
++        while not state.cancelled.is_set() and time.monotonic() < startup_deadline:
++            try:
++                conn.connect(endpoint)
++                break
++            except (FileNotFoundError, ConnectionRefusedError):
++                state.cancelled.wait(0.05)
++            except OSError:
++                return None
++        else:
++            return None
++
++        conn.sendall((json.dumps(request) + "\n").encode())
++        pending = b""
++        while not state.cancelled.is_set() and time.monotonic() < deadline:
++            try:
++                chunk = conn.recv(4096)
++            except socket.timeout:
++                continue
++            if not chunk:
++                return {"result": "browser"}
++            pending += chunk
++            if len(pending) > 32768:
++                return {"result": "browser"}
++            while b"\n" in pending:
++                line, _, pending = pending.partition(b"\n")
++                response = json.loads(line)
++                if not isinstance(response, dict):
++                    return {"result": "browser"}
++                event = response.get("event")
++                if event in ("sign-in-window", "session-check"):
++                    print(f"[vpn-rdp-entra] {event}", file=sys.stderr, flush=True)
++                elif "result" in response:
++                    return response
++        return {"result": "cancelled" if state.cancelled.is_set() else "timeout"}
 +
 +
 +def run_webview(request: dict, state: NavigateState, deadline: float):
@@ -118,6 +164,11 @@
 +        os.makedirs(profile, mode=0o700, exist_ok=True)
 +        if os.path.islink(profile) or os.stat(profile).st_mode & 0o077:
 +            return {"result": "browser"}
++        response = run_webview_session(request, state, deadline)
++        if response is not None:
++            return response
++        if state.cancelled.is_set() or time.monotonic() >= deadline:
++            return {"result": "cancelled" if state.cancelled.is_set() else "timeout"}
 +        with subprocess.Popen(["gjs", "-m", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
 +                              text=True, umask=0o077) as child:
 +            payload = json.dumps(request) + "\n"
@@ -139,7 +190,7 @@
  class Session:
      def __init__(self, channel: JsonRpcChannel):
          self.channel = channel
-@@ -209,11 +282,17 @@
+@@ -209,11 +333,17 @@
                  return
              state = NavigateState(uuid.uuid4().hex[:12])
              self.current = state
@@ -158,7 +209,7 @@
 
          user_agent = params.get("user_agent", "")
          if user_agent:
-@@ -222,14 +301,50 @@
+@@ -222,14 +352,50 @@
                    "user_agent", file=sys.stderr)
 
          if not redirect_uri.lower().startswith(BROKER_SCHEME):
@@ -212,7 +263,7 @@
          sock_path = os.path.join(runtime_dir, f"freerdp_aad_{state.freerdp_id}.sock")
          try:
              os.unlink(sock_path)
-@@ -245,11 +360,16 @@
+@@ -245,11 +411,16 @@
              server.listen(1)
              server.settimeout(0.5)
 
@@ -233,7 +284,7 @@
              while redirect_url is None and error is None:
                  if state.cancelled.is_set():
                      error = "user_cancelled"
-@@ -276,31 +396,40 @@
+@@ -276,31 +447,38 @@
                              data += chunk
                      except socket.timeout:
                          pass
@@ -266,11 +317,13 @@
          parsed = urllib.parse.urlparse(redirect_url)
          qs = urllib.parse.parse_qs(parsed.query)
          if "error" in qs:
+-            message = qs["error"][0]
+-            if "error_subcode" in qs:
+-                message += ": " + qs["error_subcode"][0]
+-            self.channel.send(make_error(msg_id, 1, message))
 +            print("[vpn-rdp-entra] browser-denied", file=sys.stderr, flush=True)
-             message = qs["error"][0]
-             if "error_subcode" in qs:
-                 message += ": " + qs["error_subcode"][0]
-             self.channel.send(make_error(msg_id, 1, message))
++            # FreeRDP treats other helper errors as permission to retry via a terminal prompt.
++            self.channel.send(make_error(msg_id, 1, "user_cancelled"))
              return
 
 +        print("[vpn-rdp-entra] session-reused" if silent else "[vpn-rdp-entra] browser-returned",
@@ -278,7 +331,7 @@
          self.channel.send(make_result(msg_id, {"status": "ok", "redirect_url": redirect_url}))
 
      def cancel(self) -> None:
-@@ -333,8 +462,7 @@
+@@ -333,8 +511,7 @@
              channel.send(make_result(
                  msg_id, {"protocol_version": 1, "helper": "freerdp-xdgopen-aad-helper/1.0"}))
          elif method == "navigate":
@@ -288,7 +341,7 @@
          elif method == "cancel":
              session.cancel()
          elif method == "shutdown":
-@@ -346,6 +474,10 @@
+@@ -346,6 +523,10 @@
 
 
  def main() -> int:
@@ -299,7 +352,7 @@
      cmd_in_arg = None
      cmd_out_arg = None
      for arg in sys.argv[1:]:
-@@ -365,11 +497,12 @@
+@@ -365,11 +546,12 @@
          print(f"[xdgopen-aad-helper] {exc}", file=sys.stderr)
          return 1
 

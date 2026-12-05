@@ -118,7 +118,6 @@ export class WindowEffects {
             this._detachWindow();
         }));
         if (selected.is_fullscreen()) this._fullscreenChanged();
-        else if (this._settings.get_boolean('fullscreen')) selected.make_fullscreen();
         this._update();
     }
 

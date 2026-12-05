@@ -145,10 +145,12 @@ function connectionGroup(page, settings, window) {
         run(vpnBusy() || vpn === 'connected' ? 'Disconnect' : 'Connect');
     });
     const rdpButton = button('Connect VPN + RDP', () => {
-        if (vpn === 'connected')
-            run(rdpOpen() || rdp === 'opening' ? 'CloseDesktop' : 'OpenDesktop');
-        else
+        if (vpn !== 'connected')
             run('ConnectAndOpenDesktop');
+        else if (rdpOpen() || rdp === 'opening')
+            run('CloseDesktop');
+        else
+            run('OpenDesktopInMode', new GLib.Variant('(b)', [settings.get_boolean('fullscreen')]));
     });
     const vpnBusy = () => vpn === 'connecting' || vpn === 'recovering';
     const rdpOpen = () => rdp === 'open' || rdp === 'signed-in';

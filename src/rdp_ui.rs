@@ -3,13 +3,53 @@ use serde_json::{Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 const TRUST_QUESTION: &str = "Do you trust the above certificate? (Y/T/N) ";
 pub const BROWSER_REDIRECT_PROMPT: &str = "Paste redirect URL here: ";
+
+pub struct EntraWebview {
+    child: Child,
+    directory: TempDir,
+}
+
+impl EntraWebview {
+    fn launch() -> Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("rdp-entra.")
+            .tempdir_in(crate::runtime_dir()?)?;
+        let child = Command::new("gjs")
+            .args(["-m", "/usr/lib/vpn-rdp-gnome/entra-webview.js", "--socket"])
+            .arg(directory.path().join("sign-in.sock"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Could not start the private Microsoft sign-in browser")?;
+        Ok(Self { child, directory })
+    }
+
+    pub fn socket(worker: &mut Option<Self>) -> Option<PathBuf> {
+        if worker
+            .as_mut()
+            .is_none_or(|current| !matches!(current.child.try_wait(), Ok(None)))
+        {
+            *worker = Self::launch().ok();
+        }
+        worker
+            .as_ref()
+            .map(|current| current.directory.path().join("sign-in.sock"))
+    }
+}
+
+impl Drop for EntraWebview {
+    fn drop(&mut self) {
+        crate::stop(&mut self.child);
+    }
+}
 
 pub fn sdl_config(command: &mut Command) -> Result<Option<TempDir>> {
     if !command.get_program().to_string_lossy().starts_with("sdl-") {

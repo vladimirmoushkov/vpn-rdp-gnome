@@ -33,6 +33,7 @@ export function configFrom(settings) {
         recoverVpn: settings.get_boolean('recover-vpn'),
         resumeVpn: settings.get_boolean('resume-vpn'),
         reviewCertificate: settings.get_boolean('review-certificate'),
+        openFullscreen: settings.get_boolean('fullscreen'),
         multimon: settings.get_boolean('multimon'),
         clipboard: settings.get_boolean('clipboard'),
         securityKeys: settings.get_boolean('security-keys'),

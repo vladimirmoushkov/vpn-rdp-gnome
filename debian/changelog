@@ -1,3 +1,9 @@
+vpn-rdp-gnome (0.5.5-1~ubuntu26.10) stonking; urgency=medium
+
+  * Keep the private Entra browser session between connections and start FreeRDP in the saved display mode.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Sat, 05 Dec 2026 22:10:00 +0200
+
 vpn-rdp-gnome (0.5.4-1~ubuntu26.10) stonking; urgency=medium
 
   * Add an optional private Entra sign-in window with silent session reuse.
