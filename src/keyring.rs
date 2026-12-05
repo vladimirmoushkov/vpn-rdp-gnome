@@ -41,14 +41,14 @@ pub enum Action {
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
-    /// Report whether a seed is available without returning its value.
+    /// Report whether a saved credential is available without returning its value.
     Status {
         #[arg(long)]
         profile: PathBuf,
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
-    /// Delete the saved seed for this profile.
+    /// Delete a saved credential for this profile.
     Forget {
         #[arg(long)]
         profile: PathBuf,
@@ -70,12 +70,6 @@ impl Kind {
             Self::VpnPassword => "vpn-password",
         }
     }
-    fn label(self) -> &'static str {
-        match self {
-            Self::TotpSeed => "--label=VPN RDP GNOME TOTP seed",
-            Self::VpnPassword => "--label=VPN RDP GNOME VPN password",
-        }
-    }
 }
 
 pub fn run(action: Action) -> Result<()> {
@@ -86,21 +80,17 @@ pub fn run(action: Action) -> Result<()> {
             period,
             kind,
         } => {
+            ensure!(
+                matches!(kind, Kind::TotpSeed),
+                "Enter the VPN password at sign-in. Use Forget to remove a password saved by an older release."
+            );
             let mut input = Zeroizing::new(String::new());
             std::io::stdin().take(4097).read_to_string(&mut input)?;
             ensure!(input.len() <= 4096, "Credential is too long");
-            let value = match kind {
-                Kind::TotpSeed => {
-                    let key = decode(&input)?;
-                    let encoded = Zeroizing::new(BASE32_NOPAD.encode(&key));
-                    Zeroizing::new(format!("{}:{period}:{}", algorithm.name(), *encoded))
-                }
-                Kind::VpnPassword => {
-                    validate_password(&input)?;
-                    // Encode so secret-tool's trailing newline cannot affect the password.
-                    Zeroizing::new(data_encoding::BASE64.encode(input.as_bytes()))
-                }
-            };
+            let key = decode(&input)?;
+            let encoded = Zeroizing::new(BASE32_NOPAD.encode(&key));
+            let value = Zeroizing::new(format!("{}:{period}:{}", algorithm.name(), *encoded));
+            forget(&profile, Kind::VpnPassword)?;
             let mut command = tool("store", &profile, kind)?;
             let mut child = command.stdin(Stdio::piped()).spawn()?;
             child
@@ -125,14 +115,20 @@ pub fn run(action: Action) -> Result<()> {
             );
         }
         Action::Forget { profile, kind } => {
-            if value(&profile, kind)?.is_some() {
-                ensure!(
-                    tool("clear", &profile, kind)?.status()?.success(),
-                    "GNOME Keyring could not remove the credential"
-                );
-            }
+            forget(&profile, kind)?;
             println!("Saved credential removed");
         }
+    }
+    Ok(())
+}
+
+pub fn forget(profile: &Path, kind: Kind) -> Result<()> {
+    if value(profile, kind)?.is_some() {
+        let result = tool("clear", profile, kind)?.output()?;
+        ensure!(
+            result.status.success() || value(profile, kind)?.is_none(),
+            "GNOME Keyring could not remove the credential"
+        );
     }
     Ok(())
 }
@@ -149,7 +145,7 @@ fn tool(action: &str, profile: &Path, kind: Kind) -> Result<Command> {
     let mut command = Command::new("secret-tool");
     command.arg(action);
     if action == "store" {
-        command.arg(kind.label());
+        command.arg("--label=VPN RDP GNOME TOTP seed");
     }
     command.args([
         "application",
@@ -224,21 +220,6 @@ fn value(profile: &Path, kind: Kind) -> Result<Option<Zeroizing<Vec<u8>>>> {
     Ok(Some(value))
 }
 
-pub fn password(profile: &Path) -> Result<Option<Zeroizing<String>>> {
-    let Some(entry) = value(profile, Kind::VpnPassword)? else {
-        return Ok(None);
-    };
-    let text = std::str::from_utf8(&entry).context("Invalid saved VPN password")?;
-    let decoded = Zeroizing::new(
-        data_encoding::BASE64
-            .decode(text.trim().as_bytes())
-            .context("Invalid saved VPN password")?,
-    );
-    let password = std::str::from_utf8(&decoded).context("Invalid saved VPN password")?;
-    validate_password(password)?;
-    Ok(Some(Zeroizing::new(password.to_owned())))
-}
-
 pub fn validate_password(password: &str) -> Result<()> {
     ensure!(
         !password.is_empty() && password.len() <= 1024 && !password.contains(['\r', '\n', '\0']),
@@ -301,6 +282,22 @@ fn code(key: &[u8], algorithm: Algorithm, counter: u64) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_to_store_a_vpn_password() {
+        let error = run(Action::Store {
+            profile: PathBuf::from("/unused.ovpn"),
+            algorithm: Algorithm::Sha1,
+            period: 30,
+            kind: Kind::VpnPassword,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("Enter the VPN password at sign-in")
+        );
+    }
 
     #[test]
     fn rfc6238_vectors_at_59_seconds() {

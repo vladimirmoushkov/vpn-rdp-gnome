@@ -1,6 +1,6 @@
 # Local Arch Linux / CachyOS package for the VPN Remote Desktop extension.
 pkgname=vpn-rdp-gnome
-pkgver=0.4.2
+pkgver=0.5.3
 pkgrel=1
 pkgdesc='GNOME OpenVPN split-tunnel and FreeRDP launcher with GNOME Keyring integration'
 arch=('x86_64' 'aarch64')

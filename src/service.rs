@@ -467,20 +467,15 @@ fn connect_vpn(
     profile.import(true)?;
     let profile = Registered(profile);
     let credential = if settings.use_keyring {
-        saved_credential(&settings.profile, status, background, cancelled)?
+        credential_with_saved_code(&settings.profile, status, cancelled)?
     } else {
         None
     };
     ensure!(!cancelled(), "VPN sign-in cancelled");
-    if background && credential.is_none() {
-        bail!(
-            "Automatic VPN sign-in needs the saved VPN password and TOTP seed. Choose Connect VPN to sign in manually."
-        );
-    }
     notify(
         status,
         if credential.is_some() {
-            "Signing in with the saved VPN credentials…"
+            "Signing in with your password and a fresh code…"
         } else {
             "Complete the NetworkManager VPN prompt…"
         },
@@ -699,15 +694,16 @@ fn is_logon(line: &str) -> bool {
         })
 }
 
-fn saved_credential(
+fn credential_with_saved_code(
     profile: &Path,
     status: &Mutex<State>,
-    background: bool,
     cancelled: impl Fn() -> bool + Copy,
 ) -> Result<Option<Zeroizing<String>>> {
-    let (seed, password) = match (keyring::lookup(profile), keyring::password(profile)) {
-        (Ok(seed), Ok(password)) => (seed, password),
-        _ => {
+    let seed = match keyring::forget(profile, keyring::Kind::VpnPassword)
+        .and_then(|()| keyring::lookup(profile))
+    {
+        Ok(seed) => seed,
+        Err(_) => {
             notify(
                 status,
                 "GNOME Keyring is unavailable. Use the manual VPN prompt.",
@@ -718,14 +714,8 @@ fn saved_credential(
     let Some(seed) = seed else {
         return Ok(None);
     };
-    let password = match password {
-        Some(password) => password,
-        None if background => return Ok(None),
-        None => {
-            notify(status, "Enter the VPN password to use the saved code");
-            prompt_password(cancelled)?
-        }
-    };
+    notify(status, "Enter the VPN password to use the saved code");
+    let password = prompt_password(cancelled)?;
     // Reserve space before copying secrets so appending a code cannot reallocate the password.
     let mut credential = Zeroizing::new(String::with_capacity(password.len() + 6));
     credential.push_str(&password);

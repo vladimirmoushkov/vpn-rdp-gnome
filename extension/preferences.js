@@ -167,7 +167,7 @@ function connectionGroup(page, settings, window) {
     page.add(actions);
 
     toggle(actions, settings, 'start-with-session', 'Start VPN with the GNOME session',
-        'Uses the saved VPN password and TOTP seed.');
+        'Opens the VPN sign-in prompt after login.');
     const recovery = toggle(actions, settings, 'recover-vpn', 'Recover VPN after a network interruption',
         'Keeps an open RDP connection if it survives. A new RDP sign-in needs your approval.');
     recovery.connect('notify::active', () => run('SetRecovery', new GLib.Variant('(b)', [recovery.active])));
@@ -271,7 +271,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
     const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in',
-        description: 'For work accounts, use a separate authenticator and enter its code at sign-in. Saving both the password and TOTP seed allows unattended sign-in from this account.'});
+        description: 'For work accounts, enter the VPN password and a code from a separate authenticator. You can save a TOTP seed for other profiles and enter the password at sign-in.'});
     vpn.add(connection);
     vpn.add(keyring);
     window.add(vpn);
@@ -299,8 +299,26 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
         adjustment: new Gtk.Adjustment({lower: 10, upper: 300, step_increment: 1, page_increment: 10, value: 30})});
     keyring.add(period);
     credential(keyring, settings, binary, {title: 'TOTP seed', kind: 'totp-seed', algorithm, period});
-    credential(keyring, settings, binary, {title: 'VPN password', kind: 'vpn-password'});
-    toggle(keyring, settings, 'use-keyring', 'Use saved VPN credentials');
+    toggle(keyring, settings, 'use-keyring', 'Use saved TOTP seed');
+
+    const oldPassword = new Adw.ActionRow({title: 'VPN password saved by an older release'});
+    oldPassword.add_suffix(button('Remove', async widget => {
+        const path = settings.get_string('profile');
+        if (!path.startsWith('/')) {
+            window.add_toast(new Adw.Toast({title: 'Choose your OpenVPN profile first.'}));
+            return;
+        }
+        widget.sensitive = false;
+        try {
+            const title = await callKeyring(binary, ['forget', '--profile', path, '--kind', 'vpn-password'], null);
+            window.add_toast(new Adw.Toast({title}));
+        } catch (error) {
+            window.add_toast(new Adw.Toast({title: error.message}));
+        } finally {
+            widget.sensitive = true;
+        }
+    }));
+    keyring.add(oldPassword);
 
     const desktop = new Adw.PreferencesPage({title: 'Remote Desktop', icon_name: 'video-display-symbolic'});
     window.add(desktop);
