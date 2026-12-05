@@ -2,7 +2,7 @@ import Adw from 'gi://Adw?version=1';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
-import {configFrom, desktopAddress, desktopConfirmation, request} from './connection.js';
+import {configFrom, desktopAddress, request} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -144,18 +144,11 @@ function connectionGroup(page, settings, window) {
     const vpnButton = button('Connect VPN', () => {
         run(vpnBusy() || vpn === 'connected' ? 'Disconnect' : 'Connect');
     });
-    const rdpButton = button('Connect RDP', () => {
-        if (rdpOpen()) {
-            run('CloseDesktop');
-            return;
-        }
-        const dialog = new Adw.AlertDialog({heading: desktopConfirmation.title, body: desktopConfirmation.message});
-        dialog.add_response('cancel', 'Cancel');
-        dialog.add_response('connect', 'Connect RDP');
-        dialog.set_close_response('cancel');
-        dialog.set_default_response('cancel');
-        dialog.connect('response::connect', () => run('OpenDesktop'));
-        dialog.present(window);
+    const rdpButton = button('Connect VPN + RDP', () => {
+        if (vpn === 'connected')
+            run(rdpOpen() || rdp === 'opening' ? 'CloseDesktop' : 'OpenDesktop');
+        else
+            run('ConnectAndOpenDesktop');
     });
     const vpnBusy = () => vpn === 'connecting' || vpn === 'recovering';
     const rdpOpen = () => rdp === 'open' || rdp === 'signed-in';
@@ -167,14 +160,18 @@ function connectionGroup(page, settings, window) {
     page.add(actions);
 
     toggle(actions, settings, 'start-with-session', 'Start VPN with the GNOME session',
-        'Opens the VPN sign-in prompt after login.');
+        'Opens the VPN sign-in prompt at login and when the service restarts.');
+    const resume = toggle(actions, settings, 'resume-vpn', 'Restore VPN after sleep',
+        'Restores a VPN that was connected before sleep. An existing RDP session stays open if its tunnel survives.');
+    resume.connect('notify::active', () => run('SetResume', new GLib.Variant('(b)', [resume.active])));
     const recovery = toggle(actions, settings, 'recover-vpn', 'Recover VPN after a network interruption',
-        'Keeps an open RDP connection if it survives. A new RDP sign-in needs your approval.');
+        'Opens the VPN sign-in prompt when the network returns.');
     recovery.connect('notify::active', () => run('SetRecovery', new GLib.Variant('(b)', [recovery.active])));
 
     async function run(method, params) {
         try {
-            await request(method, cancel, method === 'Connect' ? configFrom(settings) : params);
+            const startsVpn = method === 'Connect' || method === 'ConnectAndOpenDesktop';
+            await request(method, cancel, startsVpn ? configFrom(settings) : params);
             await refresh();
         } catch (error) {
             if (!cancel.is_cancelled()) window.add_toast(new Adw.Toast({title: error.message}));
@@ -199,8 +196,10 @@ function connectionGroup(page, settings, window) {
         }
         vpnButton.label = vpn === 'connected' ? 'Disconnect VPN' : vpnBusy() ? 'Cancel VPN' : 'Connect VPN';
         vpnButton.sensitive = vpn !== 'disconnecting';
-        rdpButton.label = rdpOpen() ? 'Disconnect RDP' : rdp === 'opening' ? 'Connecting…' : 'Connect RDP';
-        rdpButton.sensitive = vpn === 'connected' && rdp !== 'opening';
+        rdpButton.label = vpn === 'connected' ?
+            (rdpOpen() ? 'Disconnect RDP' : rdp === 'opening' ? 'Cancel RDP sign-in' : 'Connect RDP') :
+            'Connect VPN + RDP';
+        rdpButton.sensitive = vpn === 'connected' || vpn === 'off';
     }
 
     rdpButton.sensitive = false;
@@ -331,11 +330,21 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const auth = choice(target, 'Sign-in method', ['Classic Windows', 'Microsoft Entra'], settings.get_string('auth') === 'entra' ? 1 : 0);
     auth.connect('notify::selected', () => settings.set_string('auth', auth.selected === 1 ? 'entra' : 'classic'));
     entry(target, settings, 'rdp-user', 'Windows username or Entra email');
-    toggle(target, settings, 'review-certificate', 'Review unknown certificates in FreeRDP');
+    const reuse = toggle(target, settings, 'reuse-entra-session', 'Reuse Microsoft sign-in',
+        'Use the app’s private sign-in window. Microsoft controls how long its session can be reused.');
+    reuse.visible = auth.selected === 1;
+    auth.connect('notify::selected', () => reuse.visible = auth.selected === 1);
+    reuse.connect('notify::active', () => {
+        request('SetEntraSessionReuse', null, new GLib.Variant('(b)', [reuse.active]))
+            .catch(error => window.add_toast(new Adw.Toast({title: error.message})));
+    });
+    toggle(target, settings, 'review-certificate', 'Review unknown or changed certificates',
+        'Trust a certificate only after checking its fingerprint. An accepted certificate is saved for this host.');
 
     const controls = new Adw.PreferencesGroup({title: 'Display and redirection'});
     desktop.add(controls);
-    toggle(controls, settings, 'fullscreen', 'Full screen');
+    toggle(controls, settings, 'fullscreen', 'Open in full screen',
+        'The GNOME extension remembers the last mode and uses a separate workspace for full screen.');
     toggle(controls, settings, 'multimon', 'Use multiple monitors');
     toggle(controls, settings, 'clipboard', 'Share clipboard');
     toggle(controls, settings, 'security-keys', 'Share security keys and smart cards');

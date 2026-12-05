@@ -11,7 +11,7 @@
 @@ -27,22 +28,23 @@
      url = sys.argv[1]
      parsed = urllib.parse.urlparse(url)
- 
+
 -    #with open("/tmp/aad_log.txt", "a") as f:
 -    #    f.write(f"url={url}\n")
 -    #    f.write(f"parsed={parsed}\n")
@@ -23,7 +23,7 @@
 -            print(f"no state parameter found in {url!r}", file=sys.stderr)
 +            print("Missing callback state", file=sys.stderr)
              return 1
- 
+
          freerdp_id = state_values[0].split(".", 1)[0]
 -        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 +        if not re.fullmatch(r"[a-f0-9]{12}", freerdp_id):
@@ -32,7 +32,7 @@
 +        if not runtime_dir:
 +            return 1
          sock_path = os.path.join(runtime_dir, f"freerdp_aad_{freerdp_id}.sock")
- 
+
          try:
              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
 +                sock.settimeout(2.0)
@@ -41,7 +41,15 @@
          except OSError as exc:
 --- a/xdg-aad-helper.py
 +++ b/xdg-aad-helper.py
-@@ -178,8 +178,7 @@
+@@ -3,6 +3,7 @@
+
+
+ """
++import hashlib
+ import json
+ import os
+ import shutil
+@@ -178,8 +179,7 @@
          if value.startswith(prefix):
              restored.append((key, value[len(prefix):]))
          else:
@@ -51,18 +59,163 @@
              restored.append((key, value))
      new_query = urllib.parse.urlencode(restored)
      return urllib.parse.urlunparse(parsed._replace(query=new_query))
-@@ -210,7 +209,6 @@
+@@ -192,6 +192,79 @@
+         self.cancelled = threading.Event()
+
+
++def with_account_hint(url: str) -> str:
++    hint = os.environ.get("VPN_RDP_ENTRA_LOGIN_HINT", "")
++    if hint.count("@") != 1 or any(character.isspace() for character in hint):
++        return url
++    parsed = urllib.parse.urlsplit(url)
++    if (parsed.scheme != "https" or parsed.hostname not in (
++            "login.microsoftonline.com", "login.microsoftonline.us", "login.chinacloudapi.cn")
++            or not parsed.path.endswith(("/oauth2/authorize", "/oauth2/v2.0/authorize"))):
++        return url
++    if "login_hint" in urllib.parse.parse_qs(parsed.query, keep_blank_values=True):
++        return url
++    addition = urllib.parse.urlencode({"login_hint": hint})
++    return parsed._replace(query=f"{parsed.query}&{addition}" if parsed.query else addition).geturl()
++
++
++def matching_redirect(address: str, expected: str, state: str) -> bool:
++    try:
++        actual = urllib.parse.urlsplit(address)
++        expected = urllib.parse.urlsplit(expected)
++        query = urllib.parse.parse_qs(actual.query, keep_blank_values=True)
++        return (actual.scheme == expected.scheme and actual.netloc.lower() == expected.netloc.lower()
++                and actual.path == expected.path and not actual.fragment and query.get("state") == [state]
++                and ((len(query.get("code", [])) == 1 and bool(query["code"][0]) and "error" not in query)
++                     or (len(query.get("error", [])) == 1 and bool(query["error"][0]) and "code" not in query)))
++    except ValueError:
++        return False
++
++
++def webview_request(url: str, redirect: str):
++    if os.environ.get("VPN_RDP_ENTRA_REUSE_SESSION") != "1":
++        return None
++    parts = urllib.parse.urlsplit(url)
++    if (parts.scheme != "https" or parts.netloc.lower() not in (
++            "login.microsoftonline.com", "login.microsoftonline.us", "login.chinacloudapi.cn")
++            or not parts.path.endswith(("/oauth2/authorize", "/oauth2/v2.0/authorize"))):
++        return None
++    original = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
++    hint = os.environ.get("VPN_RDP_ENTRA_LOGIN_HINT", "")
++    if not hint or original.get("redirect_uri") != [redirect]:
++        return None
++    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
++    if not os.path.isabs(data_home):
++        return None
++    identity = json.dumps([parts.netloc.lower(), parts.path, hint.casefold(), original.get("client_id")])
++    profile = os.path.join(data_home, "vpn-rdp-gnome", "entra", hashlib.sha256(identity.encode()).hexdigest())
++    return profile, "prompt" not in original and os.path.isfile(os.path.join(profile, "cookies.sqlite"))
++
++
++def run_webview(request: dict, state: NavigateState, deadline: float):
++    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entra-webview.js")
++    try:
++        profile = request["profile"]
++        os.makedirs(profile, mode=0o700, exist_ok=True)
++        if os.path.islink(profile) or os.stat(profile).st_mode & 0o077:
++            return {"result": "browser"}
++        with subprocess.Popen(["gjs", "-m", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                              text=True, umask=0o077) as child:
++            payload = json.dumps(request) + "\n"
++            while not state.cancelled.is_set() and time.monotonic() < deadline:
++                try:
++                    output, _ = child.communicate(input=payload, timeout=0.25)
++                    if child.returncode != 0:
++                        return {"result": "browser"}
++                    result = json.loads(output)
++                    return result if isinstance(result, dict) else {"result": "browser"}
++                except subprocess.TimeoutExpired:
++                    payload = None
++            child.kill()
++            return {"result": "cancelled" if state.cancelled.is_set() else "timeout"}
++    except (OSError, ValueError):
++        return {"result": "browser"}
++
++
+ class Session:
+     def __init__(self, channel: JsonRpcChannel):
+         self.channel = channel
+@@ -209,11 +282,17 @@
+                 return
              state = NavigateState(uuid.uuid4().hex[:12])
              self.current = state
- 
++        try:
++            self._navigate(msg_id, params, state)
++        finally:
++            with self.lock:
++                self.current = None
+
 -        title = params.get("title", "")
++    def _navigate(self, msg_id, params: dict, state: NavigateState) -> None:
          url = params.get("url", "")
          redirect_uri = params.get("redirect_uri", "")
          timeout_ms = params.get("timeout_ms") or DEFAULT_TIMEOUT_MS
-@@ -245,9 +243,13 @@
++        deadline = time.monotonic() + timeout_ms / 1000.0
+
+         user_agent = params.get("user_agent", "")
+         if user_agent:
+@@ -222,14 +301,50 @@
+                   "user_agent", file=sys.stderr)
+
+         if not redirect_uri.lower().startswith(BROKER_SCHEME):
+-            with self.lock:
+-                self.current = None
+             self.channel.send(make_error(msg_id, 1, "unsupported_redirect_scheme"))
+             return
+
++        url = with_account_hint(url)
++        embedded = webview_request(url, redirect_uri)
++        if embedded:
++            profile, silent_allowed = embedded
++            silent_id = uuid.uuid4().hex[:12]
++            interactive, had_state = rewrite_state(url, state.freerdp_id)
++            silent, _ = rewrite_state(url + "&prompt=none", silent_id)
++            def authorize(address: str) -> dict:
++                return {"url": address, "state": urllib.parse.parse_qs(
++                    urllib.parse.urlsplit(address).query)["state"][0]}
++            result = run_webview({"redirect": redirect_uri, "profile": profile,
++                                  "interactive": authorize(interactive),
++                                  "silent": authorize(silent) if silent_allowed else None},
++                                 state, deadline)
++            if result.get("result") == "redirect":
++                phase = result.get("phase")
++                if phase == "interactive" or (phase == "silent" and silent_allowed):
++                    authorization, identifier = (silent, silent_id) if phase == "silent" else (
++                        interactive, state.freerdp_id)
++                    callback = result.get("address", "")
++                    if matching_redirect(callback, redirect_uri, authorize(authorization)["state"]):
++                        self.finish_redirect(msg_id, callback, identifier, had_state, phase == "silent")
++                        return
++                self.channel.send(make_error(msg_id, 1, "invalid_redirect"))
++                return
++            if result.get("result") in ("cancelled", "timeout"):
++                error = "user_cancelled" if result["result"] == "cancelled" else "timeout"
++                print("[vpn-rdp-entra] browser-denied" if error == "user_cancelled" else
++                      "[vpn-rdp-entra] browser-timeout", file=sys.stderr, flush=True)
++                self.channel.send(make_error(msg_id, 1, error))
++                return
++            state.freerdp_id = uuid.uuid4().hex[:12]
++
++        ensure_handler_installed()
+         effective_url, state.had_original_state = rewrite_state(url, state.freerdp_id)
++        expected_state = urllib.parse.parse_qs(urllib.parse.urlsplit(effective_url).query)["state"][0]
+
+-        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
++        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
++        if not runtime_dir:
++            self.channel.send(make_error(msg_id, 1, "missing_runtime_directory"))
++            return
+         sock_path = os.path.join(runtime_dir, f"freerdp_aad_{state.freerdp_id}.sock")
+         try:
+             os.unlink(sock_path)
+@@ -245,11 +360,16 @@
              server.listen(1)
              server.settimeout(0.5)
- 
+
 -            print(f"[xdgopen-aad-helper] navigate: opening browser for {effective_url!r} "
 -                  f"(title={title!r}), waiting on {sock_path}", file=sys.stderr)
 -            subprocess.Popen(["xdg-open", effective_url])
@@ -71,8 +224,92 @@
 +                subprocess.run(["gjs", "-m", launcher], input=effective_url, text=True, check=True,
 +                               stdout=subprocess.DEVNULL)
 +            except (OSError, subprocess.CalledProcessError):
++                print("[vpn-rdp-entra] browser-launch-failed", file=sys.stderr, flush=True)
 +                self.channel.send(make_error(msg_id, 1, "browser_launch_failed"))
 +                return
- 
-             deadline = time.monotonic() + timeout_ms / 1000.0
++            print("[vpn-rdp-entra] browser-opened", file=sys.stderr, flush=True)
+
+-            deadline = time.monotonic() + timeout_ms / 1000.0
              while redirect_url is None and error is None:
+                 if state.cancelled.is_set():
+                     error = "user_cancelled"
+@@ -276,31 +396,40 @@
+                             data += chunk
+                     except socket.timeout:
+                         pass
+-                redirect_url = data.decode(errors="replace").strip()
++                candidate = data.decode(errors="replace").strip()
++                if matching_redirect(candidate, redirect_uri, expected_state):
++                    redirect_url = candidate
+         finally:
+             server.close()
+             try:
+                 os.unlink(sock_path)
+             except FileNotFoundError:
+                 pass
+-            with self.lock:
+-                self.current = None
+
+         if error:
++            if error == "timeout":
++                print("[vpn-rdp-entra] browser-timeout", file=sys.stderr, flush=True)
+             self.channel.send(make_error(msg_id, 1, error))
+             return
+
+-        redirect_url = restore_state(redirect_url, state.freerdp_id, state.had_original_state)
++        self.finish_redirect(msg_id, redirect_url, state.freerdp_id, state.had_original_state)
++
++    def finish_redirect(self, msg_id, redirect_url: str, identifier: str, had_state: bool,
++                        silent: bool = False) -> None:
++        redirect_url = restore_state(redirect_url, identifier, had_state)
+
+         parsed = urllib.parse.urlparse(redirect_url)
+         qs = urllib.parse.parse_qs(parsed.query)
+         if "error" in qs:
++            print("[vpn-rdp-entra] browser-denied", file=sys.stderr, flush=True)
+             message = qs["error"][0]
+             if "error_subcode" in qs:
+                 message += ": " + qs["error_subcode"][0]
+             self.channel.send(make_error(msg_id, 1, message))
+             return
+
++        print("[vpn-rdp-entra] session-reused" if silent else "[vpn-rdp-entra] browser-returned",
++              file=sys.stderr, flush=True)
+         self.channel.send(make_result(msg_id, {"status": "ok", "redirect_url": redirect_url}))
+
+     def cancel(self) -> None:
+@@ -333,8 +462,7 @@
+             channel.send(make_result(
+                 msg_id, {"protocol_version": 1, "helper": "freerdp-xdgopen-aad-helper/1.0"}))
+         elif method == "navigate":
+-            threading.Thread(target=session.navigate, args=(msg_id, msg.get("params") or {}),
+-                              daemon=True).start()
++            threading.Thread(target=session.navigate, args=(msg_id, msg.get("params") or {})).start()
+         elif method == "cancel":
+             session.cancel()
+         elif method == "shutdown":
+@@ -346,6 +474,10 @@
+
+
+ def main() -> int:
++    desktop_config = os.environ.pop("VPN_RDP_DESKTOP_CONFIG_HOME", None)
++    if desktop_config:
++        # FreeRDP uses a per-session SDL config. The browser and its callback use GNOME's config.
++        os.environ["XDG_CONFIG_HOME"] = desktop_config
+     cmd_in_arg = None
+     cmd_out_arg = None
+     for arg in sys.argv[1:]:
+@@ -365,11 +497,12 @@
+         print(f"[xdgopen-aad-helper] {exc}", file=sys.stderr)
+         return 1
+
+-    ensure_handler_installed()
+-
+     channel = JsonRpcChannel(fd_in, fd_out)
+     session = Session(channel)
+-    reader_loop(channel, session)
++    try:
++        reader_loop(channel, session)
++    finally:
++        session.prepare_exit()
+     return 0

@@ -1,5 +1,7 @@
 import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -44,12 +46,14 @@ export class WindowEffects {
         this._pid = 0;
         this._bindings = new Set();
         this._windowSignals = [];
+        this._wmSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
         this._signals = [
             [global.display, global.display.connect('notify::focus-window', () => this._update())],
             [global.window_manager, global.window_manager.connect('map', () => this._pickWindow())],
             [Main.overview, Main.overview.connect('showing', () => this._update())],
             [Main.overview, Main.overview.connect('hidden', () => this._update())],
             [settings, settings.connect('changed', (_, key) => { if (effectKeys.has(key)) this._update(); })],
+            [this._wmSettings, this._wmSettings.connect('changed::button-layout', () => this._update())],
         ];
     }
 
@@ -95,13 +99,78 @@ export class WindowEffects {
         handle.connect('captured-event', (_, event) => this._dragEvent(event));
         this._controls.add_child(handle);
         this._controls.add_child(control('view-restore-symbolic', () => this._toggleFullscreen(), 'Exit full screen'));
-        this._controls.add_child(control('window-minimize-symbolic', () => this._window?.minimize(), 'Minimize Remote Desktop'));
+        this._controls.add_child(control('window-minimize-symbolic', () => this._minimize(), 'Minimize Remote Desktop'));
+        this._titlebarButton = control('window-maximize-symbolic', () => this._toggleFullscreen(), 'Enter full screen');
+        this._titlebarButton.add_style_class_name('vpn-rdp-titlebar-button');
+        this._titlebarButton.connect('destroy', () => this._titlebarButton = null);
+        this._titlebarButton.hide();
         actor.add_child(this._glow);
+        Main.layoutManager.addChrome(this._titlebarButton);
         actor.add_child(this._controls);
-        this._windowSignals = ['position-changed', 'size-changed', 'notify::fullscreen', 'notify::minimized']
+        this._windowSignals = ['position-changed', 'size-changed', 'notify::minimized', 'notify::resizeable']
             .map(signal => selected.connect(signal, () => this._update()));
-        this._windowSignals.push(selected.connect('unmanaged', () => this._detachWindow()));
+        for (const axis of ['horizontally', 'vertically'])
+            this._windowSignals.push(selected.connect(`notify::maximized-${axis}`, () => this._maximizeToFullscreen()));
+        this._windowSignals.push(selected.connect('notify::fullscreen', () => this._fullscreenChanged()));
+        this._windowSignals.push(selected.connect('unmanaged', () => {
+            if (this._desktopWorkspace === global.display.get_workspace_manager().get_active_workspace())
+                this._workspaceToReturnTo()?.activate(global.get_current_time());
+            this._detachWindow();
+        }));
+        if (selected.is_fullscreen()) this._fullscreenChanged();
+        else if (this._settings.get_boolean('fullscreen')) selected.make_fullscreen();
         this._update();
+    }
+
+    _maximizeToFullscreen() {
+        const window = this._window;
+        if (!window || this._pendingFullscreen || window.is_fullscreen() || !window.is_maximized()) return;
+        // Let Mutter complete the maximize before requesting another window state.
+        this._pendingFullscreen = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._pendingFullscreen = 0;
+            if (window.is_maximized() && !window.is_fullscreen()) {
+                window.unmaximize();
+                window.make_fullscreen();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _fullscreenChanged() {
+        const window = this._window;
+        const fullscreen = window.is_fullscreen();
+        this._settings.set_boolean('fullscreen', fullscreen);
+        const manager = global.display.get_workspace_manager();
+        const time = global.get_current_time();
+        if (fullscreen && !this._desktopWorkspace) {
+            this._returnWorkspace = window.get_workspace();
+            if (Meta.prefs_get_workspaces_only_on_primary() && !window.is_on_primary_monitor())
+                window.move_to_monitor(global.display.get_primary_monitor());
+            if (!window.is_on_all_workspaces()) {
+                const activate = manager.get_active_workspace() === this._returnWorkspace;
+                this._desktopWorkspace = manager.append_new_workspace(false, time);
+                window.change_workspace(this._desktopWorkspace);
+                if (activate) this._desktopWorkspace.activate_with_focus(window, time);
+            }
+        } else if (!fullscreen && this._desktopWorkspace) {
+            const previous = this._workspaceToReturnTo();
+            const activate = manager.get_active_workspace() === this._desktopWorkspace;
+            this._desktopWorkspace = this._returnWorkspace = null;
+            if (previous) {
+                window.change_workspace(previous);
+                if (activate) previous.activate_with_focus(window, time);
+            }
+        }
+        this._update();
+    }
+
+    _workspaceToReturnTo() {
+        const manager = global.display.get_workspace_manager();
+        const previous = this._returnWorkspace;
+        if (previous && manager.get_workspace_by_index(previous.index()) === previous)
+            return previous;
+        const index = this._desktopWorkspace?.index() ?? 0;
+        return index > 0 ? manager.get_workspace_by_index(index - 1) : null;
     }
 
     _update() {
@@ -109,7 +178,7 @@ export class WindowEffects {
         const focused = Boolean(window && this._controls && !window.minimized &&
             !Main.overview.visible && global.display.focus_window === window);
         this._setBindings(focused);
-        if (!window || !this._glow || !this._controls) return;
+        if (!window || !this._glow || !this._controls || !this._titlebarButton) return;
 
         const fullscreen = window.is_fullscreen();
         const frame = window.get_frame_rect();
@@ -127,9 +196,31 @@ export class WindowEffects {
         }
         this._glow.set_position(x - margin, y - margin);
         this._glow.visible = showGlow;
+        this._updateTitlebarButton(focused && !fullscreen, frame, -y);
         this._controls.visible = focused && fullscreen && this._settings.get_boolean('fullscreen-controls');
         if (this._controls.visible) this._positionControls(x, y, frame);
         else this._endDrag();
+    }
+
+    _updateTitlebarButton(windowed, frame, titlebarHeight) {
+        const [left, right = ''] = this._wmSettings.get_string('button-layout').split(':');
+        const leftButtons = left.split(',');
+        const rightButtons = right.split(',');
+        const onLeft = leftButtons.includes('maximize');
+        const nativeButton = (onLeft || rightButtons.includes('maximize')) && this._window.can_maximize();
+        this._titlebarButton.visible = windowed && !nativeButton;
+        if (!this._titlebarButton.visible) return;
+
+        // SDL can keep dynamic resolution while its client-side titlebar has no maximize button.
+        // Place the extension's button next to the window controls in that case.
+        const [, width] = this._titlebarButton.get_preferred_width(-1);
+        const [, height] = this._titlebarButton.get_preferred_height(width);
+        const captionHeight = Math.max(height + 4, titlebarHeight);
+        const controls = (onLeft ? leftButtons : rightButtons).filter(name => name === 'minimize' || name === 'close');
+        const inset = 6 + controls.length * Math.max(width + 4, captionHeight - 2);
+        const offset = onLeft ? inset : frame.width - width - inset;
+        this._titlebarButton.set_position(frame.x + Math.max(0, offset),
+            frame.y + Math.floor((captionHeight - height) / 2));
     }
 
     _positionControls(x, y, frame) {
@@ -186,7 +277,9 @@ export class WindowEffects {
             const x = Math.max(0, Math.min(frame.width, stageX - frame.x));
             const y = Math.max(0, Math.min(frame.height, stageY - frame.y));
             const right = frame.width - x;
-            const edge = y <= Math.min(x, right) ? 'top' : x <= right ? 'left' : 'right';
+            const sideZone = Math.min(24, frame.width / 4);
+            const edge = right <= sideZone ? 'right' : x <= sideZone ? 'left' :
+                y <= Math.min(x, right) ? 'top' : x <= right ? 'left' : 'right';
             this._drag.position = {edge, x, y};
             this._update();
         }
@@ -217,11 +310,16 @@ export class WindowEffects {
         else this._window.make_fullscreen();
     }
 
+    _minimize() {
+        if (!this._window) return;
+        this._window.minimize();
+        if (this._desktopWorkspace === global.display.get_workspace_manager().get_active_workspace())
+            this._workspaceToReturnTo()?.activate(global.get_current_time());
+    }
+
     _setBindings(focused) {
         if (focused && this._bindings.size === 0) {
-            const actions = [() => this._toggleFullscreen(), () => {
-                if (this._window && global.display.focus_window === this._window) this._window.minimize();
-            }];
+            const actions = [() => this._toggleFullscreen(), () => this._minimize()];
             bindings.forEach((name, index) => {
                 if (Main.wm.addKeybinding(name, this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
                     Shell.ActionMode.NORMAL, actions[index])) this._bindings.add(name);
@@ -235,12 +333,18 @@ export class WindowEffects {
     _detachWindow() {
         this._endDrag();
         this._setBindings(false);
+        if (this._pendingFullscreen) {
+            GLib.source_remove(this._pendingFullscreen);
+            this._pendingFullscreen = 0;
+        }
         for (const id of this._windowSignals) this._window.disconnect(id);
         this._windowSignals = [];
         this._window = null;
+        this._desktopWorkspace = this._returnWorkspace = null;
         this._glow?.destroy();
+        this._titlebarButton?.destroy();
         this._controls?.destroy();
-        this._glow = this._controls = null;
+        this._glow = this._titlebarButton = this._controls = null;
         this._glowGeometry = null;
     }
 

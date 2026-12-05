@@ -29,19 +29,15 @@ export function configFrom(settings) {
         rdpUser: settings.get_string('rdp-user').trim(),
         auth: settings.get_string('auth'),
         useKeyring: settings.get_boolean('use-keyring'),
+        reuseEntraSession: settings.get_boolean('reuse-entra-session'),
         recoverVpn: settings.get_boolean('recover-vpn'),
+        resumeVpn: settings.get_boolean('resume-vpn'),
         reviewCertificate: settings.get_boolean('review-certificate'),
-        fullscreen: settings.get_boolean('fullscreen'),
         multimon: settings.get_boolean('multimon'),
         clipboard: settings.get_boolean('clipboard'),
         securityKeys: settings.get_boolean('security-keys'),
     };
 }
-
-export const desktopConfirmation = {
-    title: 'Is the Windows PC available?',
-    message: 'A new RDP sign-in can interrupt someone using the PC. Connect when it is available.',
-};
 
 export function bundledSettings(moduleUrl) {
     const source = Gio.SettingsSchemaSource.new_from_directory(

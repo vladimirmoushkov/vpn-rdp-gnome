@@ -1,13 +1,14 @@
 # Local Arch Linux / CachyOS package for the VPN Remote Desktop extension.
 pkgname=vpn-rdp-gnome
-pkgver=0.5.3
+pkgver=0.5.4
 pkgrel=1
 pkgdesc='GNOME OpenVPN split-tunnel and FreeRDP launcher with GNOME Keyring integration'
 arch=('x86_64' 'aarch64')
 license=('LicenseRef-Unspecified' 'Apache-2.0')
 depends=('gnome-shell' 'gjs' 'libadwaita' 'glib2' 'libsecret' 'gnome-keyring'
-         'networkmanager' 'networkmanager-openvpn' 'iproute2' 'freerdp>=2:3.33.1' 'python' 'polkit' 'xdg-utils' 'desktop-file-utils')
+         'networkmanager' 'networkmanager-openvpn' 'iproute2' 'freerdp>=2:3.33.1' 'python' 'polkit' 'xdg-utils' 'desktop-file-utils' 'coreutils')
 makedepends=('cargo')
+optdepends=('webkitgtk-6.0: reuse Microsoft Entra sign-in in the app')
 options=('!debug' '!lto')
 _freerdp_version=3.33.1
 source=("freerdp-${_freerdp_version}.tar.gz::https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/${_freerdp_version}")

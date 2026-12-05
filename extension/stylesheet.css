@@ -15,3 +15,12 @@
 .vpn-rdp-window-button:hover {
   background-color: rgba(129, 198, 255, 0.25);
 }
+
+.vpn-rdp-titlebar-button {
+  border-radius: 14px;
+  background-color: rgba(29, 43, 61, 0.84);
+}
+
+.vpn-rdp-titlebar-button:hover {
+  background-color: rgb(47, 98, 155);
+}

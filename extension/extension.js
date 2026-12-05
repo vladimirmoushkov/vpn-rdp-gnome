@@ -1,14 +1,11 @@
-import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
-import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {configFrom, desktopConfirmation, request} from './connection.js';
+import {configFrom, request} from './connection.js';
 import {WindowEffects} from './window-effects.js';
 
 export default class VpnRdpGnome extends Extension {
@@ -25,16 +22,14 @@ export default class VpnRdpGnome extends Extension {
         this._status.label.set_width(305);
         menu.addMenuItem(this._status);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this._connect = menu.addAction('Connect VPN', () => {
-            const config = configFrom(this._settings);
-            if (!config.profile || (!config.host && !config.desktopIp)) {
-                this.openPreferences();
-                return;
-            }
-            this._call('Connect', config);
-        });
+        this._connect = menu.addAction('Connect VPN', () => this._connectVpn('Connect'));
         this._disconnect = menu.addAction('Disconnect VPN', () => this._call('Disconnect'));
-        this._open = menu.addAction('Connect RDP', () => this._confirmDesktop());
+        this._open = menu.addAction('Connect RDP', () => {
+            if (this._vpn === 'connected')
+                this._call('OpenDesktop');
+            else
+                this._connectVpn('ConnectAndOpenDesktop');
+        });
         this._close = menu.addAction('Close Remote Desktop', () => this._call('CloseDesktop'));
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         menu.addAction('Preferences', () => this.openPreferences(), 'emblem-system-symbolic');
@@ -47,23 +42,6 @@ export default class VpnRdpGnome extends Extension {
         });
     }
 
-    _confirmDesktop() {
-        if (this._confirmation) return;
-        const dialog = new ModalDialog.ModalDialog({shouldFadeOut: false});
-        this._confirmation = dialog;
-        dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
-            title: desktopConfirmation.title, description: desktopConfirmation.message,
-        }));
-        const cancel = dialog.addButton({label: 'Cancel', key: Clutter.KEY_Escape, action: () => dialog.close()});
-        dialog.setInitialKeyFocus(cancel);
-        dialog.addButton({label: 'Connect RDP', action: () => {
-            dialog.close();
-            this._call('OpenDesktop');
-        }});
-        dialog.connect('destroy', () => this._confirmation = null);
-        if (!dialog.open()) dialog.destroy();
-    }
-
     async _call(method, config) {
         const cancel = this._cancel;
         try {
@@ -72,6 +50,15 @@ export default class VpnRdpGnome extends Extension {
         } catch (error) {
             if (!cancel.is_cancelled()) Main.notify('VPN Remote Desktop', error.message);
         }
+    }
+
+    _connectVpn(method) {
+        const config = configFrom(this._settings);
+        if (!config.profile || (!config.host && !config.desktopIp)) {
+            this.openPreferences();
+            return;
+        }
+        this._call(method, config);
     }
 
     async _refresh() {
@@ -96,17 +83,21 @@ export default class VpnRdpGnome extends Extension {
     }
 
     _show(vpn, rdp, message) {
+        this._vpn = vpn;
         const connected = vpn === 'connected';
         const busy = vpn === 'connecting' || vpn === 'disconnecting' || vpn === 'recovering';
         const desktop = rdp === 'open' || rdp === 'signed-in';
+        const opening = rdp === 'opening';
         this._icon.icon_name = connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic';
         this._status.label.text = message || 'VPN disconnected';
         this._connect.visible = !connected && !busy;
         this._disconnect.visible = connected || vpn === 'connecting' || vpn === 'recovering';
         this._disconnect.label.text = connected ? 'Disconnect VPN' :
             vpn === 'recovering' ? 'Cancel VPN recovery' : 'Cancel VPN sign-in';
-        this._open.visible = connected && !desktop && rdp !== 'opening';
-        this._close.visible = connected && desktop;
+        this._open.visible = !busy && !desktop && !opening;
+        this._open.label.text = connected ? 'Connect RDP' : 'Connect VPN + RDP';
+        this._close.visible = connected && (desktop || opening);
+        this._close.label.text = opening ? 'Cancel RDP sign-in' : 'Close Remote Desktop';
     }
 
     disable() {
@@ -114,7 +105,6 @@ export default class VpnRdpGnome extends Extension {
         this._timer = 0;
         this._cancel?.cancel();
         this._cancel = null;
-        this._confirmation?.close();
         this._effects?.destroy();
         this._effects = null;
         this._indicator?.destroy();

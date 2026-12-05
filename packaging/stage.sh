@@ -27,6 +27,8 @@ install -Dm644 "$packaging/$service.hosts.policy" "$root/usr/share/polkit-1/acti
 
 install -Dm755 "$packaging/hosts-helper" "$lib/hosts-helper"
 install -Dm644 "$packaging/entra-browser.js" "$lib/entra-browser.js"
+install -Dm644 "$packaging/entra-webview.js" "$lib/entra-webview.js"
+install -Dm644 "$packaging/certificate-review.js" "$lib/certificate-review.js"
 install -Dm755 "$freerdp/client/common/xdg-aad-helper/xdg-aad-helper.py" "$lib/freerdp-xdg-aad-helper"
 install -Dm755 "$freerdp/client/common/xdg-aad-helper/freerdp_aad_handler.py" "$lib/freerdp-aad-handler"
 install -Dm644 "$freerdp/LICENSE" "$root$license_dir/FreeRDP-LICENSE"

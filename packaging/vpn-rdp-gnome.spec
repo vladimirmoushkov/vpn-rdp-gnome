@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.3
+Version:        0.5.4
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -14,7 +14,8 @@ BuildRequires:  tar, gzip
 Requires:       gnome-shell >= 51, gnome-shell < 52, gjs, libadwaita, gtk4
 Requires:       NetworkManager, NetworkManager-openvpn-gnome, freerdp >= 2:3.33.1
 Requires:       libsecret, gnome-keyring, iproute, python3, polkit, systemd
-Requires:       xdg-utils, desktop-file-utils
+Requires:       xdg-utils, desktop-file-utils, /usr/bin/stdbuf
+Recommends:     webkitgtk6.0
 
 %description
 Connect a split-tunnel OpenVPN profile and launch one Windows desktop from
@@ -49,8 +50,21 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sat Dec 05 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.4-1
+- Add an optional private Entra sign-in window with silent session reuse.
+
 * Sat Dec 05 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.3-1
 - Prompt for the VPN password and build packages with signed attestations.
+- Open fullscreen from the title bar and keep GNOME shortcuts local.
+
+* Sat Dec 05 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.2-1
+- Restore VPN on service restart, add one-click VPN and RDP, and fix Entra certificate review.
+
+* Sat Dec 05 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.1-1
+- Restore Entra browser sign-in and show pending RDP attempts separately.
+
+* Sat Dec 05 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.0-1
+- Update RDP startup, window handling and VPN wake recovery.
 
 * Mon Nov 30 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.4.2-1
 - Require a patched FreeRDP client and remap Rust build paths.

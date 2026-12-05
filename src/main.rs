@@ -1,6 +1,7 @@
 mod keyring;
 mod network;
 mod profile;
+mod rdp_ui;
 mod service;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -211,12 +212,19 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertificateMode {
+    Strict,
+    Review,
+    Probe,
+}
+
 fn rdp_command(
     host: &str,
     target: SocketAddr,
     auth: RdpAuth,
     user: &str,
-    review_certificate: bool,
+    certificate_mode: CertificateMode,
 ) -> Result<Command> {
     ensure!(valid_host(host), "Enter an RDP hostname or IP address");
     let (client, _, config) = freerdp()?;
@@ -235,8 +243,22 @@ fn rdp_command(
                         || ENTRA_HELPERS.iter().any(|helper| feature(&config, helper))),
                 "FreeRDP needs an Entra browser helper"
             );
-            if let Some(helper) = external {
+            if certificate_mode == CertificateMode::Probe {
+                // SDL's auth-only mode requires non-empty credentials. This fixed placeholder
+                // only passes that local check. AAD is the sole allowed security protocol
+                // and the probe's closed input and disabled helper cannot supply an OAuth token.
+                command.args([
+                    "/p:certificate-review-placeholder",
+                    "/azure:auth-helper:/usr/bin/false",
+                    "+auth-only",
+                    "+force-console-callbacks",
+                    "/tune:FreeRDP_CertificateCallbackPreferPEM:FALSE",
+                ]);
+            } else if let Some(helper) = external {
                 command.arg(format!("/azure:auth-helper:{}", helper.display()));
+            }
+            if certificate_mode != CertificateMode::Probe {
+                command.env("VPN_RDP_ENTRA_LOGIN_HINT", user);
             }
             "aad"
         }
@@ -244,12 +266,19 @@ fn rdp_command(
     command.args([
         format!("/v:{target}"),
         format!("/server-name:{host}"),
-        format!("/u:{user}"),
+        format!(
+            "/u:{}",
+            if certificate_mode == CertificateMode::Probe {
+                "certificate-probe@example.invalid"
+            } else {
+                user
+            }
+        ),
         format!("/sec:{security}"),
-        if review_certificate {
-            format!("/cert:name:{host}")
-        } else {
+        if certificate_mode == CertificateMode::Strict {
             format!("/cert:deny,name:{host}")
+        } else {
+            format!("/cert:name:{host}")
         },
         "/proxy:ignore".into(),
         "-auto-reconnect".into(),
@@ -277,7 +306,12 @@ fn launch_rdp(
     tunnel: &str,
 ) -> Result<()> {
     verify_path(target, tunnel)?;
-    let mut child = rdp_command(host, target, auth, user, review_certificate)?
+    let certificate_mode = if review_certificate {
+        CertificateMode::Review
+    } else {
+        CertificateMode::Strict
+    };
+    let mut child = rdp_command(host, target, auth, user, certificate_mode)?
         .spawn()
         .context("Could not start FreeRDP")?;
     loop {

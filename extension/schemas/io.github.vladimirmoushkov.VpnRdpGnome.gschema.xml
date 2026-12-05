@@ -11,8 +11,10 @@
     <key name="rdp-user" type="s"><default>''</default></key>
     <key name="auth" type="s"><default>'classic'</default><choices><choice value="classic"/><choice value="entra"/></choices></key>
     <key name="use-keyring" type="b"><default>false</default></key>
+    <key name="reuse-entra-session" type="b"><default>false</default></key>
     <key name="start-with-session" type="b"><default>false</default></key>
     <key name="recover-vpn" type="b"><default>false</default></key>
+    <key name="resume-vpn" type="b"><default>true</default></key>
     <key name="review-certificate" type="b"><default>false</default></key>
     <key name="fullscreen" type="b"><default>false</default></key>
     <key name="multimon" type="b"><default>false</default></key>
