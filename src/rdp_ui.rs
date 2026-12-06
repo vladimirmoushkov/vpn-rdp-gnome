@@ -70,6 +70,12 @@ pub fn sdl_config(command: &mut Command) -> Result<Option<TempDir>> {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     preferences.insert("UseLocalMouseScrollDirection".into(), true.into());
+    // The GNOME controls cover these actions. Keep the default Right Shift shortcuts out of typing.
+    let modifiers = preferences.entry("SDL_KeyModMask").or_insert(Value::Null);
+    // An empty array would enable shortcuts with no modifier in FreeRDP.
+    if modifiers.as_array().is_none_or(Vec::is_empty) {
+        *modifiers = serde_json::json!(["KMOD_NONE"]);
+    }
     std::fs::write(
         config.join("sdl-freerdp.json"),
         serde_json::to_vec(&preferences)?,

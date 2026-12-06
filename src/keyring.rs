@@ -170,7 +170,8 @@ impl Seed {
             ensure!(!cancelled(), "VPN sign-in cancelled");
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let period = u64::from(self.period);
-            if period - now % period >= 4 {
+            // Leave time for OpenVPN to try another address before sending the code.
+            if period - now % period >= (period / 2).min(15) {
                 return Ok(Zeroizing::new(format!(
                     "{:06}",
                     code(&self.key, self.algorithm, now / period)?

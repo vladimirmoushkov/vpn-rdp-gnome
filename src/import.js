@@ -56,6 +56,9 @@ try {
         throw new Error('The import must preserve OpenVPN server-name verification');
     if (options.username)
         vpn.add_data_item('username', options.username);
+    // Let OpenVPN try the next DNS address within NetworkManager's VPN activation timeout.
+    if (vpn.get_data_item('connect-timeout') === null)
+        vpn.add_data_item('connect-timeout', '10');
     vpn.set_secret_flags('password', NM.SettingSecretFlags.NOT_SAVED);
     vpn.set_secret_flags('cert-pass', NM.SettingSecretFlags.NOT_SAVED);
 

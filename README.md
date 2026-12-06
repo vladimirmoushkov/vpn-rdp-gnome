@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.5.5-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.5.6-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.5.5
+  --source-ref refs/tags/v0.5.6
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.5.5-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.5.6-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.5.5-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.5.6-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.5.5-1.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.5.6-1.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -45,7 +45,7 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 3. In **Remote Desktop**, choose **Classic Windows** or **Microsoft Entra**, then enter the port and username. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
 4. When the Windows PC is available, choose **Connect VPN + RDP** on **General** or in the top-bar menu. If the VPN is already up, choose **Connect RDP**. Use **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
 
-For a profile that permits local authenticator enrollment, save the TOTP seed in GNOME Keyring and enable **Use saved TOTP seed**. Enter a Base32 seed or use the `hex:` prefix and match the enrollment algorithm and period. The app prompts for the VPN password and sends it with a fresh code through a private pipe. When this mode is used, v0.5.3 also clears the legacy password stored for that profile.
+For a profile that permits local authenticator enrollment, save the TOTP seed in GNOME Keyring and enable **Use saved TOTP seed**. Enter a Base32 seed or use the `hex:` prefix and match the enrollment algorithm and period. The app prompts for the VPN password, adds a fresh code and gives the combined credential to NetworkManager once. If the server requests new credentials, choose **Connect VPN** for a fresh attempt. Saving or using the seed clears any legacy password stored by the app for that profile.
 
 To switch an existing work profile to a separate authenticator, verify that the separate device can generate usable codes. Turn off **Use saved TOTP seed**, then use **Remove** on the TOTP seed and legacy password rows to clear both entries for the selected profile.
 
@@ -62,6 +62,8 @@ FreeRDP validates the configured hostname and reuses certificates saved for that
 For Entra connections, **Reuse Microsoft sign-in** opens a private sign-in window the first time. Later connections try silent Microsoft sign-in using the same private browser session while the user service is running. Entra controls whether the browser can reuse sign-in after the service restarts. If Microsoft needs you to sign in again, the window opens for that request. **Open in Browser** uses your normal browser if your organization requires it. This option uses WebKitGTK 6.0 and stores its private browser profile under `$XDG_DATA_HOME/vpn-rdp-gnome/entra` (usually `~/.local/share/vpn-rdp-gnome/entra`). The browser and the app have separate sign-in sessions.
 
 The first desktop connection opens in a window by default. When full screen is saved, FreeRDP starts in full screen and requests that display size during sign-in. With the top-bar extension enabled, the title-bar maximize button enters full screen. The extension adds a full-screen button to the title bar when the client has no maximize button. Full screen moves the desktop to its own GNOME workspace and remembers that mode for the next connection. Exiting full screen restores the window and its previous workspace. Drag the controls by the grip to dock the strip flush to the top, left, or right edge. **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+N** minimizes the window. SDL3 leaves GNOME shortcuts active and follows the local scroll direction, including GNOME's natural scrolling preference.
+
+While the RDP window has focus, **Alt+Shift** can switch Windows input languages even if GNOME uses the same combination. The launcher disables FreeRDP's built-in Right Shift shortcuts by default. An explicit, nonempty `SDL_KeyModMask` in your FreeRDP preferences still applies.
 
 To update the system hostname mapping from a terminal, use the same package helper with sudo:
 

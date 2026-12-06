@@ -5,12 +5,16 @@ import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
+import {InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {getKeyboardManager} from 'resource:///org/gnome/shell/misc/keyboardManager.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const outerWidth = 18;
 const innerWidth = 9;
 const bindings = ['rdp-toggle-fullscreen', 'rdp-minimize'];
 const effectKeys = new Set(['window-glow', 'fullscreen-glow', 'fullscreen-controls', 'controls-edge', 'controls-offset']);
+const altShiftOptions = new Set(['grp:alt_shift_toggle', 'grp:alt_shift_toggle_bidir',
+    'grp:lalt_lshift_toggle', 'grp:ralt_rshift_toggle']);
 
 function paintGlow(area, fullscreen) {
     const [width, height] = area.get_surface_size();
@@ -47,6 +51,17 @@ export class WindowEffects {
         this._bindings = new Set();
         this._windowSignals = [];
         this._wmSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
+        this._inputSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.input-sources'});
+        this._keyboard = getKeyboardManager();
+        this._remoteKeyboardFocus = false;
+        this._keyboardOverride = new InjectionManager();
+        const effects = this;
+        // Mutter handles the XKB layout switch even when a Wayland client grabs shortcuts.
+        this._keyboardOverride.overrideMethod(this._keyboard, '_buildOptionsString', original => function () {
+            const options = original.call(this);
+            return effects._remoteKeyboardFocus ? options.split(',')
+                .filter(option => !altShiftOptions.has(option)).join(',') : options;
+        });
         this._signals = [
             [global.display, global.display.connect('notify::focus-window', () => this._update())],
             [global.window_manager, global.window_manager.connect('map', () => this._pickWindow())],
@@ -176,6 +191,7 @@ export class WindowEffects {
         const window = this._window;
         const focused = Boolean(window && this._controls && !window.minimized &&
             !Main.overview.visible && global.display.focus_window === window);
+        this._setRemoteKeyboardFocus(focused);
         this._setBindings(focused);
         if (!window || !this._glow || !this._controls || !this._titlebarButton) return;
 
@@ -329,9 +345,17 @@ export class WindowEffects {
         }
     }
 
+    _setRemoteKeyboardFocus(focused) {
+        if (this._remoteKeyboardFocus === focused) return;
+        this._remoteKeyboardFocus = focused;
+        if (this._inputSettings.get_strv('xkb-options').some(option => altShiftOptions.has(option)))
+            this._keyboard.reapply();
+    }
+
     _detachWindow() {
         this._endDrag();
         this._setBindings(false);
+        this._setRemoteKeyboardFocus(false);
         if (this._pendingFullscreen) {
             GLib.source_remove(this._pendingFullscreen);
             this._pendingFullscreen = 0;
@@ -349,6 +373,7 @@ export class WindowEffects {
 
     destroy() {
         this._detachWindow();
+        this._keyboardOverride.clear();
         for (const [object, id] of this._signals) object.disconnect(id);
         this._signals = [];
     }

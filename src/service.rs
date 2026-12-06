@@ -3,13 +3,14 @@ use crate::network::{
     active_tunnel, interface_owns_default, nmcli, probe_destinations, read, verify_path,
 };
 use crate::profile::Profile;
+use crate::vpn_sign_in;
 use crate::{
     CertificateMode, RdpAuth, rdp_command, runtime_dir, stop, valid_host, wait_for_sign_in,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use serde::Deserialize;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -760,41 +761,11 @@ fn connect_vpn(
             "Complete the NetworkManager VPN prompt…"
         },
     );
-    let mut command = nmcli();
-    command
-        .args(["--wait", "90", "connection", "up", "uuid", &profile.0.uuid])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if credential.is_some() {
-        command
-            .args(["passwd-file", "/dev/stdin"])
-            .stdin(Stdio::piped());
-    }
-    let mut child = command
-        .spawn()
-        .context("Could not start NetworkManager VPN sign-in")?;
-    if let Some(value) = credential {
-        let result = child
-            .stdin
-            .take()
-            .context("Could not create a private VPN password pipe")
-            .and_then(|mut pipe| {
-                writeln!(pipe, "vpn.secrets.password:{}", *value)
-                    .context("Could not send the VPN password")
-            });
-        if let Err(error) = result {
-            stop(&mut child);
-            return Err(error);
-        }
-    }
-    let result = wait_for_sign_in(child, cancelled)?;
-    if !result.success() && background && !network_available() {
+    let result = vpn_sign_in::activate(&profile.0.uuid, credential, cancelled);
+    if result.is_err() && background && !cancelled() && !network_available() {
         return Ok(None);
     }
-    ensure!(
-        result.success(),
-        "VPN sign-in failed. Check the connection or credentials, then choose Connect VPN."
-    );
+    result?;
     let interface = active_tunnel(&profile.0.uuid)?;
     ensure!(
         !interface_owns_default(&interface)?,
@@ -1174,6 +1145,7 @@ fn credential_with_saved_code(
     };
     notify(status, "Enter the VPN password to use the saved code");
     let password = prompt_password(cancelled)?;
+    notify(status, "Preparing a fresh VPN authenticator code…");
     // Reserve space before copying secrets so appending a code cannot reallocate the password.
     let mut credential = Zeroizing::new(String::with_capacity(password.len() + 6));
     credential.push_str(&password);

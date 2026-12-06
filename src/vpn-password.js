@@ -8,7 +8,7 @@ app.connect('activate', () => {
         default_width: 400, resizable: false});
     const layout = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 12,
         margin_top: 18, margin_bottom: 18, margin_start: 18, margin_end: 18});
-    const label = new Gtk.Label({label: 'Enter your VPN password. The saved authenticator code is added automatically.',
+    const label = new Gtk.Label({label: 'Enter only your VPN password. The app adds the six-digit code from GNOME Keyring.',
         wrap: true, xalign: 0});
     const password = new Gtk.PasswordEntry({placeholder_text: 'VPN password'});
     const connect = new Gtk.Button({label: 'Connect', sensitive: false});

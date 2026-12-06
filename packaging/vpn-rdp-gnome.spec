@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.5
+Version:        0.5.6
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -50,6 +50,10 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sun Dec 06 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.6-1
+- Forward Alt+Shift to the focused RDP session and disable FreeRDP's default typing shortcuts.
+- Improve VPN endpoint failover and stop retrying a rejected authenticator code.
+
 * Sat Dec 05 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.5-1
 - Keep the private Entra browser session between connections and start FreeRDP in the saved display mode.
 

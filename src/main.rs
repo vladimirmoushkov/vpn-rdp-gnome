@@ -3,6 +3,7 @@ mod network;
 mod profile;
 mod rdp_ui;
 mod service;
+mod vpn_sign_in;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
