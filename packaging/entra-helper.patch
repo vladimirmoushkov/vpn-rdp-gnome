@@ -49,7 +49,15 @@
  import json
  import os
  import shutil
-@@ -178,8 +179,7 @@
+@@ -16,6 +17,7 @@
+
+ DEFAULT_TIMEOUT_MS = 180000
+ BROKER_SCHEME = "ms-appx-web://"
++NATIVE_REDIRECT = "https://login.microsoftonline.com/common/oauth2/nativeclient"
+ DESKTOP_FILE_NAME = "freerdp-aad-handler.desktop"
+
+
+@@ -178,8 +180,7 @@
          if value.startswith(prefix):
              restored.append((key, value[len(prefix):]))
          else:
@@ -59,7 +67,7 @@
              restored.append((key, value))
      new_query = urllib.parse.urlencode(restored)
      return urllib.parse.urlunparse(parsed._replace(query=new_query))
-@@ -192,6 +192,130 @@
+@@ -192,6 +193,128 @@
          self.cancelled = threading.Event()
 
 
@@ -108,9 +116,7 @@
 +        return None
 +    identity = json.dumps([parts.netloc.lower(), parts.path, hint.casefold(), original.get("client_id")])
 +    profile = os.path.join(data_home, "vpn-rdp-gnome", "entra", hashlib.sha256(identity.encode()).hexdigest())
-+    known_session = (os.environ.get("VPN_RDP_ENTRA_SOCKET")
-+                     or os.path.isfile(os.path.join(profile, "cookies.sqlite")))
-+    return profile, "prompt" not in original and bool(known_session)
++    return profile, original.get("prompt")
 +
 +
 +def run_webview_session(request: dict, state: NavigateState, deadline: float):
@@ -140,15 +146,15 @@
 +            except socket.timeout:
 +                continue
 +            if not chunk:
-+                return {"result": "browser"}
++                return {"result": "unavailable"}
 +            pending += chunk
 +            if len(pending) > 32768:
-+                return {"result": "browser"}
++                return {"result": "unavailable"}
 +            while b"\n" in pending:
 +                line, _, pending = pending.partition(b"\n")
 +                response = json.loads(line)
 +                if not isinstance(response, dict):
-+                    return {"result": "browser"}
++                    return {"result": "unavailable"}
 +                event = response.get("event")
 +                if event in ("sign-in-window", "session-check"):
 +                    print(f"[vpn-rdp-entra] {event}", file=sys.stderr, flush=True)
@@ -163,7 +169,7 @@
 +        profile = request["profile"]
 +        os.makedirs(profile, mode=0o700, exist_ok=True)
 +        if os.path.islink(profile) or os.stat(profile).st_mode & 0o077:
-+            return {"result": "browser"}
++            return {"result": "unavailable"}
 +        response = run_webview_session(request, state, deadline)
 +        if response is not None:
 +            return response
@@ -176,21 +182,21 @@
 +                try:
 +                    output, _ = child.communicate(input=payload, timeout=0.25)
 +                    if child.returncode != 0:
-+                        return {"result": "browser"}
++                        return {"result": "unavailable"}
 +                    result = json.loads(output)
-+                    return result if isinstance(result, dict) else {"result": "browser"}
++                    return result if isinstance(result, dict) else {"result": "unavailable"}
 +                except subprocess.TimeoutExpired:
 +                    payload = None
 +            child.kill()
 +            return {"result": "cancelled" if state.cancelled.is_set() else "timeout"}
 +    except (OSError, ValueError):
-+        return {"result": "browser"}
++        return {"result": "unavailable"}
 +
 +
  class Session:
      def __init__(self, channel: JsonRpcChannel):
          self.channel = channel
-@@ -209,11 +333,17 @@
+@@ -209,11 +332,17 @@
                  return
              state = NavigateState(uuid.uuid4().hex[:12])
              self.current = state
@@ -209,32 +215,37 @@
 
          user_agent = params.get("user_agent", "")
          if user_agent:
-@@ -222,14 +352,50 @@
+@@ -221,15 +350,72 @@
+                   "opens the system browser and cannot override its User-Agent; ignoring "
                    "user_agent", file=sys.stderr)
 
-         if not redirect_uri.lower().startswith(BROKER_SCHEME):
+-        if not redirect_uri.lower().startswith(BROKER_SCHEME):
 -            with self.lock:
 -                self.current = None
++        native = redirect_uri == NATIVE_REDIRECT
++        if not native and not redirect_uri.lower().startswith(BROKER_SCHEME):
              self.channel.send(make_error(msg_id, 1, "unsupported_redirect_scheme"))
              return
 
 +        url = with_account_hint(url)
 +        embedded = webview_request(url, redirect_uri)
 +        if embedded:
-+            profile, silent_allowed = embedded
++            profile, prompt = embedded
++            silent_only = prompt == ["none"]
++            silent_allowed = silent_only or prompt is None
 +            silent_id = uuid.uuid4().hex[:12]
 +            interactive, had_state = rewrite_state(url, state.freerdp_id)
-+            silent, _ = rewrite_state(url + "&prompt=none", silent_id)
++            silent, _ = rewrite_state(url if silent_only else url + "&prompt=none", silent_id)
 +            def authorize(address: str) -> dict:
 +                return {"url": address, "state": urllib.parse.parse_qs(
 +                    urllib.parse.urlsplit(address).query)["state"][0]}
-+            result = run_webview({"redirect": redirect_uri, "profile": profile,
++            result = run_webview({"redirect": redirect_uri, "profile": profile, "silentOnly": silent_only,
 +                                  "interactive": authorize(interactive),
 +                                  "silent": authorize(silent) if silent_allowed else None},
 +                                 state, deadline)
 +            if result.get("result") == "redirect":
 +                phase = result.get("phase")
-+                if phase == "interactive" or (phase == "silent" and silent_allowed):
++                if (phase == "interactive" and not silent_only) or (phase == "silent" and silent_allowed):
 +                    authorization, identifier = (silent, silent_id) if phase == "silent" else (
 +                        interactive, state.freerdp_id)
 +                    callback = result.get("address", "")
@@ -243,13 +254,31 @@
 +                        return
 +                self.channel.send(make_error(msg_id, 1, "invalid_redirect"))
 +                return
++            if result.get("result") == "load-failed":
++                print("[vpn-rdp-entra] load-failed", file=sys.stderr, flush=True)
++                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++                return
++            if result.get("result") in ("unavailable", "busy"):
++                print("[vpn-rdp-entra] private-unavailable", file=sys.stderr, flush=True)
++                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++                return
 +            if result.get("result") in ("cancelled", "timeout"):
 +                error = "user_cancelled" if result["result"] == "cancelled" else "timeout"
 +                print("[vpn-rdp-entra] browser-denied" if error == "user_cancelled" else
 +                      "[vpn-rdp-entra] browser-timeout", file=sys.stderr, flush=True)
 +                self.channel.send(make_error(msg_id, 1, error))
 +                return
++            if native and not silent_only and result.get("result") == "browser":
++                # The external browser needs a new FreeRDP request with its own redirect.
++                print("[vpn-rdp-entra] system-browser-required", file=sys.stderr, flush=True)
++            if silent_only:
++                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++                return
 +            state.freerdp_id = uuid.uuid4().hex[:12]
++
++        if native:
++            self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++            return
 +
 +        ensure_handler_installed()
          effective_url, state.had_original_state = rewrite_state(url, state.freerdp_id)
@@ -263,7 +292,7 @@
          sock_path = os.path.join(runtime_dir, f"freerdp_aad_{state.freerdp_id}.sock")
          try:
              os.unlink(sock_path)
-@@ -245,11 +411,16 @@
+@@ -245,11 +431,16 @@
              server.listen(1)
              server.settimeout(0.5)
 
@@ -284,7 +313,7 @@
              while redirect_url is None and error is None:
                  if state.cancelled.is_set():
                      error = "user_cancelled"
-@@ -276,31 +447,38 @@
+@@ -276,31 +467,38 @@
                              data += chunk
                      except socket.timeout:
                          pass
@@ -331,7 +360,7 @@
          self.channel.send(make_result(msg_id, {"status": "ok", "redirect_url": redirect_url}))
 
      def cancel(self) -> None:
-@@ -333,8 +511,7 @@
+@@ -333,8 +531,7 @@
              channel.send(make_result(
                  msg_id, {"protocol_version": 1, "helper": "freerdp-xdgopen-aad-helper/1.0"}))
          elif method == "navigate":
@@ -341,7 +370,7 @@
          elif method == "cancel":
              session.cancel()
          elif method == "shutdown":
-@@ -346,6 +523,10 @@
+@@ -346,6 +543,10 @@
 
 
  def main() -> int:
@@ -352,7 +381,7 @@
      cmd_in_arg = None
      cmd_out_arg = None
      for arg in sys.argv[1:]:
-@@ -365,11 +546,12 @@
+@@ -365,12 +566,13 @@
          print(f"[xdgopen-aad-helper] {exc}", file=sys.stderr)
          return 1
 
@@ -366,3 +395,6 @@
 +    finally:
 +        session.prepare_exit()
      return 0
+
+
+ if __name__ == "__main__":

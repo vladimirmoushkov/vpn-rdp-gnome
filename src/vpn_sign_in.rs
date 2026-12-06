@@ -15,6 +15,17 @@ const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Activ
 const NEW_CODE: &str = "The VPN server requested new credentials. Check the VPN password and saved code, then choose Connect VPN again.";
 type Settings = HashMap<String, HashMap<String, OwnedValue>>;
 
+#[derive(Debug)]
+pub struct CredentialsRejected(&'static str);
+
+impl std::fmt::Display for CredentialsRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CredentialsRejected {}
+
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.NetworkManager.SecretAgent")]
 enum AgentError {
@@ -162,7 +173,10 @@ fn activate_on_bus(
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         ensure!(!cancelled(), "VPN sign-in cancelled");
-        ensure!(!needs_new_code.load(Ordering::Relaxed), "{NEW_CODE}");
+        ensure!(
+            !needs_new_code.load(Ordering::Relaxed),
+            CredentialsRejected(NEW_CODE)
+        );
         ensure!(
             Instant::now() < deadline,
             "The VPN connection attempt timed out. Check that the VPN server is reachable."
@@ -173,7 +187,10 @@ fn activate_on_bus(
                 match state {
                     // NM_ACTIVE_CONNECTION_STATE_ACTIVATED and DEACTIVATED.
                     2 => return Ok(()),
-                    4 if needs_new_code.load(Ordering::Relaxed) => bail!(NEW_CODE),
+                    4 if needs_new_code.load(Ordering::Relaxed) => {
+                        bail!(CredentialsRejected(NEW_CODE))
+                    }
+                    4 if reason == 10 => bail!(CredentialsRejected(activation_failure(reason))),
                     4 => bail!(activation_failure(reason)),
                     _ => {}
                 }

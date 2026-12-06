@@ -16,11 +16,14 @@
   background-color: rgba(129, 198, 255, 0.25);
 }
 
-.vpn-rdp-titlebar-button {
-  border-radius: 14px;
-  background-color: rgba(29, 43, 61, 0.84);
+.vpn-rdp-titlebar-controls {
+  spacing: 2px;
+  padding: 1px 3px;
+  border-radius: 6px;
+  background-color: rgba(35, 38, 45, 0.88);
 }
 
-.vpn-rdp-titlebar-button:hover {
-  background-color: rgb(47, 98, 155);
+.vpn-rdp-titlebar-controls .vpn-rdp-window-button {
+  padding: 3px 4px;
+  border-radius: 4px;
 }

@@ -16,7 +16,7 @@
     <key name="recover-vpn" type="b"><default>false</default></key>
     <key name="resume-vpn" type="b"><default>true</default></key>
     <key name="review-certificate" type="b"><default>false</default></key>
-    <key name="fullscreen" type="b"><default>false</default></key>
+    <key name="fullscreen" type="b"><default>true</default></key>
     <key name="multimon" type="b"><default>false</default></key>
     <key name="clipboard" type="b"><default>false</default></key>
     <key name="security-keys" type="b"><default>false</default></key>

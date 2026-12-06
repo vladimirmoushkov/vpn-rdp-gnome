@@ -91,6 +91,7 @@ enum RdpAuth {
 }
 
 const FREERDP_CLIENTS: &[&str] = &["sdl-freerdp3", "sdl-freerdp", "xfreerdp3", "xfreerdp"];
+const PACKAGED_ENTRA_HELPER: &str = "/usr/lib/vpn-rdp-gnome/freerdp-xdg-aad-helper";
 const ENTRA_HELPERS: &[&str] = &[
     "WITH_XDG_AAD_AUTH_HELPER",
     "WITH_WEBVIEW_AAD_AUTH_HELPER",
@@ -170,17 +171,15 @@ fn feature(config: &str, name: &str) -> bool {
 fn entra_helper() -> Option<PathBuf> {
     let local = std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".local/libexec/freerdp/freerdp-xdg-aad-helper"));
-    [PathBuf::from(
-        "/usr/lib/vpn-rdp-gnome/freerdp-xdg-aad-helper",
-    )]
-    .into_iter()
-    .chain(local)
-    .find(|path| {
-        path.is_file()
-            && path
-                .metadata()
-                .is_ok_and(|meta| meta.permissions().mode() & 0o122 == 0o100)
-    })
+    [PathBuf::from(PACKAGED_ENTRA_HELPER)]
+        .into_iter()
+        .chain(local)
+        .find(|path| {
+            path.is_file()
+                && path
+                    .metadata()
+                    .is_ok_and(|meta| meta.permissions().mode() & 0o122 == 0o100)
+        })
 }
 
 fn doctor() -> Result<()> {
@@ -226,6 +225,7 @@ fn rdp_command(
     auth: RdpAuth,
     user: &str,
     certificate_mode: CertificateMode,
+    private_entra: bool,
 ) -> Result<Command> {
     ensure!(valid_host(host), "Enter an RDP hostname or IP address");
     let (client, _, config) = freerdp()?;
@@ -256,7 +256,12 @@ fn rdp_command(
                     "/tune:FreeRDP_CertificateCallbackPreferPEM:FALSE",
                 ]);
             } else if let Some(helper) = external {
-                command.arg(format!("/azure:auth-helper:{}", helper.display()));
+                let mut option = format!("/azure:auth-helper:{}", helper.display());
+                if private_entra && helper == std::path::Path::new(PACKAGED_ENTRA_HELPER) {
+                    // FreeRDP uses this printf format in both the authorize and token requests.
+                    option.push_str(",avd-token:https%%3A%%2F%%2Flogin.microsoftonline.com%%2Fcommon%%2Foauth2%%2Fnativeclient");
+                }
+                command.arg(option);
             }
             if certificate_mode != CertificateMode::Probe {
                 command.env("VPN_RDP_ENTRA_LOGIN_HINT", user);
@@ -312,7 +317,7 @@ fn launch_rdp(
     } else {
         CertificateMode::Strict
     };
-    let mut child = rdp_command(host, target, auth, user, certificate_mode)?
+    let mut child = rdp_command(host, target, auth, user, certificate_mode, false)?
         .spawn()
         .context("Could not start FreeRDP")?;
     loop {

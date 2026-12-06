@@ -1,0 +1,12 @@
+[Unit]
+Description=VPN Remote Desktop Microsoft sign-in browser
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+RuntimeDirectory=vpn-rdp-entra
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/gjs -m /usr/lib/vpn-rdp-gnome/entra-webview.js --socket %t/vpn-rdp-entra/sign-in.sock
+StandardOutput=null
+StandardError=null

@@ -162,7 +162,7 @@ function connectionGroup(page, settings, window) {
     page.add(actions);
 
     toggle(actions, settings, 'start-with-session', 'Start VPN with the GNOME session',
-        'Opens the VPN sign-in prompt at login and when the service restarts.');
+        'Starts VPN sign-in when you log in to GNOME.');
     const resume = toggle(actions, settings, 'resume-vpn', 'Restore VPN after sleep',
         'Restores a VPN that was connected before sleep. An existing RDP session stays open if its tunnel survives.');
     resume.connect('notify::active', () => run('SetResume', new GLib.Variant('(b)', [resume.active])));
@@ -302,7 +302,8 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     credential(keyring, settings, binary, {title: 'TOTP seed', kind: 'totp-seed', algorithm, period});
     toggle(keyring, settings, 'use-keyring', 'Use saved TOTP seed');
 
-    const oldPassword = new Adw.ActionRow({title: 'VPN password saved by an older release'});
+    const oldPassword = new Adw.ActionRow({title: 'Remembered VPN password',
+        subtitle: 'Removes the password for this GNOME login and any copy saved by an older version.'});
     oldPassword.add_suffix(button('Remove', async widget => {
         const path = settings.get_string('profile');
         if (!path.startsWith('/')) {
@@ -311,7 +312,9 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
         }
         widget.sensitive = false;
         try {
-            const title = await callKeyring(binary, ['forget', '--profile', path, '--kind', 'vpn-password'], null);
+            await callKeyring(binary, ['forget', '--profile', path, '--kind', 'vpn-password'], null);
+            const title = await callKeyring(binary, ['forget-session-password', '--profile', path,
+                `--user=${settings.get_string('vpn-user').trim()}`], null);
             window.add_toast(new Adw.Toast({title}));
         } catch (error) {
             window.add_toast(new Adw.Toast({title: error.message}));
@@ -346,7 +349,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const controls = new Adw.PreferencesGroup({title: 'Display and redirection'});
     desktop.add(controls);
     toggle(controls, settings, 'fullscreen', 'Open in full screen',
-        'The GNOME extension remembers the last mode and uses a separate workspace for full screen.');
+        'Starts in full screen until you switch to windowed mode. GNOME remembers your last choice.');
     toggle(controls, settings, 'multimon', 'Use multiple monitors');
     toggle(controls, settings, 'clipboard', 'Share clipboard');
     toggle(controls, settings, 'security-keys', 'Share security keys and smart cards');

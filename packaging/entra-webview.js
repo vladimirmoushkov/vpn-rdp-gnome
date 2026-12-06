@@ -40,11 +40,9 @@ function signIn(request, progress, reply) {
 
     let finished = false;
     let phase = request.silent ? 'silent' : 'interactive';
-    let timer = 0;
     function finish(result) {
         if (finished) return;
         finished = true;
-        if (timer) GLib.source_remove(timer);
         view.stop_loading();
         window.destroy();
         reply(result);
@@ -58,8 +56,6 @@ function signIn(request, progress, reply) {
     }
 
     function openInteractive() {
-        if (timer) GLib.source_remove(timer);
-        timer = 0;
         phase = 'transition';
         GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             if (!finished && phase === 'transition') showSignIn();
@@ -71,7 +67,7 @@ function signIn(request, progress, reply) {
         if (type === WebKit.PolicyDecisionType.RESPONSE) {
             if (decision.is_mime_type_supported()) return false;
             decision.ignore();
-            finish({result: 'browser'});
+            finish({result: phase === 'interactive' ? 'browser' : 'load-failed'});
             return true;
         }
         const address = decision.get_navigation_action().get_request().get_uri();
@@ -86,6 +82,8 @@ function signIn(request, progress, reply) {
             uri.get_host()?.toLowerCase() === expected.get_host()?.toLowerCase() &&
             uri.get_path() === expected.get_path()) {
             decision.ignore();
+            if (uri.get_port() !== expected.get_port() || uri.get_userinfo() !== null ||
+                uri.get_fragment() !== null) return true;
             if (phase === 'transition' || finished) return true;
             let query;
             try {
@@ -94,7 +92,7 @@ function signIn(request, progress, reply) {
                 return true;
             }
             if (query.state !== request[phase].state) return true;
-            if (phase === 'silent' && interactionRequired.has(query.error))
+            if (phase === 'silent' && !request.silentOnly && interactionRequired.has(query.error))
                 openInteractive();
             else
                 finish({result: 'redirect', address, phase});
@@ -107,17 +105,18 @@ function signIn(request, progress, reply) {
             return false;
         }
         decision.ignore();
-        if (phase !== 'transition') finish({result: 'browser'});
+        if (phase !== 'transition')
+            finish({result: phase === 'interactive' ? 'browser' : 'unavailable'});
         return true;
     });
     view.connect('load-failed', (_, _event, _address, error) => {
         if (!finished && phase !== 'transition' &&
             !error.matches(WebKit.NetworkError, WebKit.NetworkError.CANCELLED) &&
             !error.matches(WebKit.PolicyError, WebKit.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE))
-            finish({result: 'browser'});
+            finish({result: 'load-failed'});
         return true;
     });
-    view.connect('web-process-terminated', () => finish({result: 'browser'}));
+    view.connect('web-process-terminated', () => finish({result: 'load-failed'}));
     window.connect('close-request', () => {
         finish({result: 'cancelled'});
         return true;
@@ -126,11 +125,6 @@ function signIn(request, progress, reply) {
 
     if (request.silent) {
         progress('session-check');
-        timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 8, () => {
-            timer = 0;
-            openInteractive();
-            return GLib.SOURCE_REMOVE;
-        });
         view.load_uri(request.silent.url);
     } else {
         showSignIn();

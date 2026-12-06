@@ -1,6 +1,6 @@
 # Local Arch Linux / CachyOS package for the VPN Remote Desktop extension.
 pkgname=vpn-rdp-gnome
-pkgver=0.5.6
+pkgver=0.5.7
 pkgrel=1
 pkgdesc='GNOME OpenVPN split-tunnel and FreeRDP launcher with GNOME Keyring integration'
 arch=('x86_64' 'aarch64')
@@ -26,6 +26,7 @@ build() {
 check() {
     sh "$startdir/packaging/cargo.sh" test --release --locked --manifest-path "$startdir/Cargo.toml" --target-dir "$srcdir/rust-target"
     python -B "$startdir/packaging/test_hosts.py"
+    python -B "$startdir/packaging/test_entra.py" "$srcdir/FreeRDP-${_freerdp_version}/client/common/xdg-aad-helper/xdg-aad-helper.py"
     glib-compile-schemas --strict --dry-run "$startdir/extension/schemas"
     desktop-file-validate "$startdir/packaging/io.github.vladimirmoushkov.VpnRdpGnome.Settings.desktop"
     desktop-file-validate "$startdir/packaging/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop"

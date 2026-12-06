@@ -6,6 +6,5 @@ PartOf=graphical-session.target
 Type=dbus
 BusName=io.github.vladimirmoushkov.VpnRdpGnome
 ExecStart=/usr/bin/vpn-rdp-gnome serve
-ExecStartPost=-/usr/bin/gjs -m /usr/share/gnome-shell/extensions/vpn-rdp-gnome@vladimirmoushkov.github.io/autostart.js
 KillMode=mixed
 TimeoutStopSec=25

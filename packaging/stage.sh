@@ -21,6 +21,7 @@ glib-compile-schemas --strict "$ext/schemas"
 
 install -Dm644 "$packaging/$service.service" "$root/usr/share/dbus-1/services/$service.service"
 install -Dm644 "$packaging/vpn-rdp-gnome.service" "$root/usr/lib/systemd/user/vpn-rdp-gnome.service"
+install -Dm644 "$packaging/vpn-rdp-entra.service" "$root/usr/lib/systemd/user/vpn-rdp-entra.service"
 install -Dm644 "$packaging/$service.Settings.desktop" "$root/usr/share/applications/$service.Settings.desktop"
 install -Dm644 "$packaging/$service.Autostart.desktop" "$root/etc/xdg/autostart/$service.Autostart.desktop"
 install -Dm644 "$packaging/$service.hosts.policy" "$root/usr/share/polkit-1/actions/$service.hosts.policy"

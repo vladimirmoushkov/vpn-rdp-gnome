@@ -12,7 +12,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -38,17 +38,17 @@ struct Settings {
     reuse_entra_session: bool,
     #[serde(default)]
     recover_vpn: bool,
-    #[serde(default = "resume_by_default")]
+    #[serde(default = "enabled_by_default")]
     resume_vpn: bool,
     review_certificate: bool,
-    #[serde(default)]
+    #[serde(default = "enabled_by_default")]
     open_fullscreen: bool,
     multimon: bool,
     clipboard: bool,
     security_keys: bool,
 }
 
-fn resume_by_default() -> bool {
+fn enabled_by_default() -> bool {
     true
 }
 
@@ -139,7 +139,6 @@ struct State {
     rdp: &'static str,
     message: String,
     window_pid: u32,
-    entra_webview: Option<crate::rdp_ui::EntraWebview>,
 }
 
 impl Default for State {
@@ -150,7 +149,6 @@ impl Default for State {
             rdp: "closed",
             message: String::new(),
             window_pid: 0,
-            entra_webview: None,
         }
     }
 }
@@ -236,7 +234,7 @@ impl Manager {
     }
 
     fn set_entra_session_reuse(&self, enabled: bool) {
-        let mut state = self.status.lock().unwrap();
+        let state = self.status.lock().unwrap();
         if let Some(session) = &state.session {
             session
                 .intent
@@ -244,7 +242,8 @@ impl Manager {
                 .store(enabled, Ordering::Relaxed);
         }
         if !enabled && state.rdp != "opening" {
-            state.entra_webview = None;
+            drop(state);
+            crate::rdp_ui::run_entra_service("stop");
         }
     }
 
@@ -360,7 +359,7 @@ fn dbus_error(error: anyhow::Error) -> zbus::fdo::Error {
 pub fn serve() -> Result<()> {
     let manager = Manager::default();
     let status = manager.status.clone();
-    let _connection = zbus::blocking::connection::Builder::session()?
+    let connection = zbus::blocking::connection::Builder::session()?
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, manager)?
         .build()?;
@@ -371,6 +370,12 @@ pub fn serve() -> Result<()> {
         }
     });
     let stopping = Arc::new(AtomicBool::new(false));
+    let notification_status = status.clone();
+    let notification_stop = stopping.clone();
+    let notification_bus = connection.clone();
+    std::thread::spawn(move || {
+        announce_progress(&notification_bus, &notification_status, &notification_stop);
+    });
     let flag = stopping.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
     while !stopping.load(Ordering::Relaxed) {
@@ -378,16 +383,81 @@ pub fn serve() -> Result<()> {
     }
     loop {
         {
-            let mut state = status.lock().unwrap();
+            let state = status.lock().unwrap();
             match &state.session {
                 Some(session) => session.intent.cancelled.store(true, Ordering::Relaxed),
-                None => {
-                    state.entra_webview = None;
-                    return Ok(());
-                }
+                None => return Ok(()),
             }
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn announce_progress(
+    connection: &zbus::blocking::Connection,
+    status: &Mutex<State>,
+    stopping: &AtomicBool,
+) {
+    const INTERFACE: &str = "org.freedesktop.Notifications";
+    let Ok(notifications) = zbus::blocking::Proxy::new(
+        connection,
+        INTERFACE,
+        "/org/freedesktop/Notifications",
+        INTERFACE,
+    ) else {
+        return;
+    };
+    let mut last_message = String::new();
+    let mut changed_at = Instant::now();
+    let mut reminded = false;
+    let mut notification = 0u32;
+    let hints = std::collections::HashMap::from([("transient", zbus::zvariant::Value::from(true))]);
+    while !stopping.load(Ordering::Relaxed) {
+        let (message, busy) = {
+            let state = status.lock().unwrap();
+            (
+                state.message.clone(),
+                matches!(state.vpn, "connecting" | "recovering" | "disconnecting")
+                    || state.rdp == "opening",
+            )
+        };
+        let changed = message != last_message;
+        if changed {
+            changed_at = Instant::now();
+            reminded = false;
+        }
+        let remind = busy
+            && !reminded
+            && changed_at.elapsed() >= Duration::from_secs(20)
+            && !["Enter", "Complete", "Review"]
+                .iter()
+                .any(|prefix| message.starts_with(prefix));
+        if (changed || remind) && !message.is_empty() {
+            let mut body = message
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            if remind {
+                body.push_str("\nThis step is still in progress.");
+                reminded = true;
+            }
+            let result = notifications.call::<_, _, u32>(
+                "Notify",
+                &(
+                    "VPN Remote Desktop",
+                    notification,
+                    "network-vpn-symbolic",
+                    "VPN Remote Desktop",
+                    &body,
+                    Vec::<&str>::new(),
+                    &hints,
+                    -1i32,
+                ),
+            );
+            notification = result.unwrap_or_default();
+            last_message = message;
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
@@ -442,6 +512,7 @@ struct RemoteDesktop {
     signed_in: bool,
     approved_certificate: Option<bool>,
     certificate_denied: bool,
+    needs_system_browser: bool,
     sign_in_failure: Option<&'static str>,
     stopped: Arc<AtomicBool>,
     _sdl_config: Option<tempfile::TempDir>,
@@ -452,6 +523,7 @@ enum DesktopStage {
     Connect,
     ReviewCertificate,
     ConnectAfterReview,
+    SystemBrowser,
 }
 
 #[derive(Clone)]
@@ -462,16 +534,11 @@ struct DesktopOptions {
 }
 
 impl DesktopOptions {
-    fn new(
-        settings: &Settings,
-        intent: &VpnIntent,
-        status: &Mutex<State>,
-        fullscreen: bool,
-    ) -> Self {
+    fn new(settings: &Settings, intent: &VpnIntent, fullscreen: bool) -> Self {
         let reuse_entra_session =
             matches!(settings.auth, RdpAuth::Entra) && intent.reuse_entra_session();
         let entra_socket = reuse_entra_session
-            .then(|| crate::rdp_ui::EntraWebview::socket(&mut status.lock().unwrap().entra_webview))
+            .then(crate::rdp_ui::entra_socket)
             .flatten();
         Self {
             fullscreen,
@@ -483,6 +550,7 @@ impl DesktopOptions {
 
 enum DesktopEvent {
     CertificateDenied,
+    SystemBrowserRequired,
     CertificateAnswer(Option<bool>),
     SignInProgress(&'static str),
     SignInFailed(&'static str),
@@ -503,6 +571,7 @@ impl RemoteDesktop {
             };
             match event {
                 Some(DesktopEvent::CertificateDenied) => self.certificate_denied = true,
+                Some(DesktopEvent::SystemBrowserRequired) => self.needs_system_browser = true,
                 Some(DesktopEvent::CertificateAnswer(accepted)) => {
                     self.approved_certificate = accepted;
                     if accepted == Some(true) {
@@ -518,10 +587,10 @@ impl RemoteDesktop {
                     self.sign_in_failure = Some(message);
                     notify(status, message);
                 }
-                Some(DesktopEvent::DesktopReady | DesktopEvent::SignedIn) if !exited => {
+                Some(DesktopEvent::DesktopReady | DesktopEvent::SignedIn) => {
                     self.ready |= matches!(event, Some(DesktopEvent::DesktopReady));
                     self.signed_in |= matches!(event, Some(DesktopEvent::SignedIn));
-                    if self.ready {
+                    if self.ready && !exited {
                         let mut state = status.lock().unwrap();
                         state.window_pid = self.child.id();
                         (state.rdp, state.message) = if self.signed_in {
@@ -539,6 +608,15 @@ impl RemoteDesktop {
 
     fn next_stage(&self, settings: &Settings) -> Option<DesktopStage> {
         match self.stage {
+            DesktopStage::Connect | DesktopStage::ConnectAfterReview
+                if self.needs_system_browser
+                    && self.options.reuse_entra_session
+                    && !self.ready
+                    && !self.signed_in
+                    && !self.certificate_denied =>
+            {
+                Some(DesktopStage::SystemBrowser)
+            }
             DesktopStage::Connect
                 if matches!(settings.auth, RdpAuth::Entra)
                     && settings.review_certificate
@@ -640,7 +718,9 @@ fn run_session(
             }
             state.vpn = "connected";
             state.rdp = "closed";
-            state.message = if recovering {
+            state.message = if vpn.remember_failed {
+                "VPN connected. GNOME Keyring could not remember your password for this login."
+            } else if recovering {
                 "VPN restored. Connect RDP when the Windows PC is available."
             } else {
                 "VPN connected. Choose Connect RDP when the Windows PC is available."
@@ -661,7 +741,7 @@ fn run_session(
                     .is_ok()
             {
                 state.rdp = "opening";
-                state.message = "Checking the route to Remote Desktop…".into();
+                state.message = "VPN connected. Checking the route to Remote Desktop…".into();
             }
         }
         let loss = watch_vpn(
@@ -724,6 +804,7 @@ fn wait_for_uplink(retry_at: Instant, cancelled: impl Fn() -> bool) -> bool {
 struct VpnTunnel {
     profile: Registered,
     interface: String,
+    remember_failed: bool,
 }
 
 impl VpnTunnel {
@@ -739,6 +820,10 @@ fn connect_vpn(
     background: bool,
     cancelled: impl Fn() -> bool + Copy,
 ) -> Result<Option<VpnTunnel>> {
+    notify(
+        status,
+        "Loading the OpenVPN profile and split-tunnel routes…",
+    );
     let profile = Profile::prepare(
         &settings.profile,
         routes,
@@ -747,10 +832,10 @@ fn connect_vpn(
     )?;
     profile.import(true)?;
     let profile = Registered(profile);
-    let credential = if settings.use_keyring {
-        credential_with_saved_code(&settings.profile, status, cancelled)?
+    let (credential, remember) = if settings.use_keyring {
+        credential_with_saved_code(settings, status, cancelled)?
     } else {
-        None
+        (None, None)
     };
     ensure!(!cancelled(), "VPN sign-in cancelled");
     notify(
@@ -762,16 +847,32 @@ fn connect_vpn(
         },
     );
     let result = vpn_sign_in::activate(&profile.0.uuid, credential, cancelled);
+    if matches!(&result, Err(error) if error.is::<vpn_sign_in::CredentialsRejected>())
+        && settings.use_keyring
+    {
+        let _ = keyring::forget_session_password(&settings.profile, &settings.vpn_user);
+    }
     if result.is_err() && background && !cancelled() && !network_available() {
         return Ok(None);
     }
     result?;
+    notify(
+        status,
+        "VPN authenticated. Verifying the split-tunnel routes…",
+    );
     let interface = active_tunnel(&profile.0.uuid)?;
     ensure!(
         !interface_owns_default(&interface)?,
         "The VPN installed a default route and was closed."
     );
-    Ok(Some(VpnTunnel { profile, interface }))
+    let remember_failed = remember.is_some_and(|password| {
+        keyring::remember_password(&settings.profile, &settings.vpn_user, &password).is_err()
+    });
+    Ok(Some(VpnTunnel {
+        profile,
+        interface,
+        remember_failed,
+    }))
 }
 
 fn watch_vpn(
@@ -891,7 +992,6 @@ fn watch_vpn(
                         DesktopOptions::new(
                             settings,
                             intent,
-                            status,
                             fullscreen.unwrap_or(settings.open_fullscreen),
                         ),
                     )
@@ -932,6 +1032,7 @@ fn set_desktop(status: &Mutex<State>, desktop: &'static str, message: impl Into<
 fn desktop_start_message(settings: &Settings, stage: DesktopStage) -> &'static str {
     match (settings.auth, stage) {
         (_, DesktopStage::ReviewCertificate) => "Review the Remote Desktop certificate…",
+        (_, DesktopStage::SystemBrowser) => "Opening your browser for Microsoft sign-in…",
         (RdpAuth::Entra, _) => "Connecting to Windows. Waiting for Microsoft sign-in…",
         (RdpAuth::Classic, _) => "Connecting to Windows. Complete any FreeRDP prompts…",
     }
@@ -958,12 +1059,14 @@ fn open_desktop(
     } else {
         CertificateMode::Strict
     };
+    let private_entra = options.reuse_entra_session && stage != DesktopStage::SystemBrowser;
     let mut command = rdp_command(
         identity,
         target,
         settings.auth,
         &settings.rdp_user,
         certificate_mode,
+        private_entra,
     )?;
     let sdl_config = crate::rdp_ui::sdl_config(&mut command)?;
     command.arg("/dynamic-resolution");
@@ -971,11 +1074,7 @@ fn open_desktop(
         if matches!(settings.auth, RdpAuth::Entra) {
             command.env(
                 "VPN_RDP_ENTRA_REUSE_SESSION",
-                if options.reuse_entra_session {
-                    "1"
-                } else {
-                    "0"
-                },
+                if private_entra { "1" } else { "0" },
             );
             if let Some(socket) = &options.entra_socket {
                 command.env("VPN_RDP_ENTRA_SOCKET", socket);
@@ -1067,6 +1166,7 @@ fn open_desktop(
         signed_in: false,
         approved_certificate: None,
         certificate_denied: false,
+        needs_system_browser: false,
         sign_in_failure: None,
         stopped,
         _sdl_config: sdl_config,
@@ -1075,6 +1175,13 @@ fn open_desktop(
 
 fn desktop_event(line: &str) -> Option<DesktopEvent> {
     match line {
+        "[vpn-rdp-entra] system-browser-required" => Some(DesktopEvent::SystemBrowserRequired),
+        "[vpn-rdp-entra] private-unavailable" => Some(DesktopEvent::SignInFailed(
+            "Private Microsoft sign-in is unavailable. Try again or turn off Reuse Microsoft sign-in to use your browser.",
+        )),
+        "[vpn-rdp-entra] load-failed" => Some(DesktopEvent::SignInFailed(
+            "Could not load Microsoft sign-in. Check the connection and try again.",
+        )),
         "[vpn-rdp-entra] session-check" => Some(DesktopEvent::SignInProgress(
             "Checking your saved Microsoft sign-in…",
         )),
@@ -1124,10 +1231,12 @@ fn is_logon(line: &str) -> bool {
 }
 
 fn credential_with_saved_code(
-    profile: &Path,
+    settings: &Settings,
     status: &Mutex<State>,
     cancelled: impl Fn() -> bool + Copy,
-) -> Result<Option<Zeroizing<String>>> {
+) -> Result<(Option<Zeroizing<String>>, Option<Zeroizing<String>>)> {
+    let profile = &settings.profile;
+    notify(status, "Checking GNOME Keyring for your VPN sign-in…");
     let seed = match keyring::forget(profile, keyring::Kind::VpnPassword)
         .and_then(|()| keyring::lookup(profile))
     {
@@ -1137,24 +1246,28 @@ fn credential_with_saved_code(
                 status,
                 "GNOME Keyring is unavailable. Use the manual VPN prompt.",
             );
-            return Ok(None);
+            return Ok((None, None));
         }
     };
     let Some(seed) = seed else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    notify(status, "Enter the VPN password to use the saved code");
-    let password = prompt_password(cancelled)?;
+    let (password, remember) = match keyring::session_password(profile, &settings.vpn_user) {
+        Ok(Some(password)) => (password, false),
+        _ => {
+            notify(status, "Enter the VPN password to use the saved code.");
+            prompt_password(cancelled)?
+        }
+    };
     notify(status, "Preparing a fresh VPN authenticator code…");
     // Reserve space before copying secrets so appending a code cannot reallocate the password.
     let mut credential = Zeroizing::new(String::with_capacity(password.len() + 6));
     credential.push_str(&password);
-    drop(password);
     credential.push_str(&seed.fresh_code(cancelled)?);
-    Ok(Some(credential))
+    Ok((Some(credential), remember.then_some(password)))
 }
 
-fn prompt_password(cancelled: impl Fn() -> bool) -> Result<Zeroizing<String>> {
+fn prompt_password(cancelled: impl Fn() -> bool) -> Result<(Zeroizing<String>, bool)> {
     let directory = tempfile::tempdir()?;
     let script = directory.path().join("vpn-password.js");
     std::fs::write(&script, include_str!("vpn-password.js"))?;
@@ -1174,11 +1287,17 @@ fn prompt_password(cancelled: impl Fn() -> bool) -> Result<Zeroizing<String>> {
         "VPN password prompt failed"
     );
     let mut password = Zeroizing::new(String::new());
-    output.take(1026).read_to_string(&mut password)?;
+    output.take(1027).read_to_string(&mut password)?;
     if !password.ends_with('\n') {
         bail!("VPN sign-in cancelled");
     }
     password.pop();
+    let remember = match password.chars().next() {
+        Some('0') => false,
+        Some('1') => true,
+        _ => bail!("The VPN password prompt returned an invalid response"),
+    };
+    password.remove(0);
     keyring::validate_password(&password)?;
-    Ok(password)
+    Ok((password, remember))
 }

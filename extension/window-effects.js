@@ -115,12 +115,11 @@ export class WindowEffects {
         this._controls.add_child(handle);
         this._controls.add_child(control('view-restore-symbolic', () => this._toggleFullscreen(), 'Exit full screen'));
         this._controls.add_child(control('window-minimize-symbolic', () => this._minimize(), 'Minimize Remote Desktop'));
-        this._titlebarButton = control('window-maximize-symbolic', () => this._toggleFullscreen(), 'Enter full screen');
-        this._titlebarButton.add_style_class_name('vpn-rdp-titlebar-button');
-        this._titlebarButton.connect('destroy', () => this._titlebarButton = null);
-        this._titlebarButton.hide();
+        this._titlebarControls = new St.BoxLayout({style_class: 'vpn-rdp-titlebar-controls', visible: false});
+        this._titlebarControls.add_child(control('window-minimize-symbolic', () => this._minimize(), 'Minimize Remote Desktop'));
+        this._titlebarControls.add_child(control('view-fullscreen-symbolic', () => this._toggleFullscreen(), 'Enter full screen'));
         actor.add_child(this._glow);
-        Main.layoutManager.addChrome(this._titlebarButton);
+        Main.layoutManager.addChrome(this._titlebarControls);
         actor.add_child(this._controls);
         this._windowSignals = ['position-changed', 'size-changed', 'notify::minimized', 'notify::resizeable']
             .map(signal => selected.connect(signal, () => this._update()));
@@ -153,7 +152,8 @@ export class WindowEffects {
     _fullscreenChanged() {
         const window = this._window;
         const fullscreen = window.is_fullscreen();
-        this._settings.set_boolean('fullscreen', fullscreen);
+        if (!window.minimized)
+            this._settings.set_boolean('fullscreen', fullscreen);
         const manager = global.display.get_workspace_manager();
         const time = global.get_current_time();
         if (fullscreen && !this._desktopWorkspace) {
@@ -193,7 +193,7 @@ export class WindowEffects {
             !Main.overview.visible && global.display.focus_window === window);
         this._setRemoteKeyboardFocus(focused);
         this._setBindings(focused);
-        if (!window || !this._glow || !this._controls || !this._titlebarButton) return;
+        if (!window || !this._glow || !this._controls || !this._titlebarControls) return;
 
         const fullscreen = window.is_fullscreen();
         const frame = window.get_frame_rect();
@@ -211,30 +211,27 @@ export class WindowEffects {
         }
         this._glow.set_position(x - margin, y - margin);
         this._glow.visible = showGlow;
-        this._updateTitlebarButton(focused && !fullscreen, frame, -y);
+        this._updateTitlebarControls(focused && !fullscreen, frame, -y);
         this._controls.visible = focused && fullscreen && this._settings.get_boolean('fullscreen-controls');
         if (this._controls.visible) this._positionControls(x, y, frame);
         else this._endDrag();
     }
 
-    _updateTitlebarButton(windowed, frame, titlebarHeight) {
+    _updateTitlebarControls(windowed, frame, titlebarHeight) {
+        this._titlebarControls.visible = windowed;
+        if (!windowed) return;
         const [left, right = ''] = this._wmSettings.get_string('button-layout').split(':');
-        const leftButtons = left.split(',');
-        const rightButtons = right.split(',');
-        const onLeft = leftButtons.includes('maximize');
-        const nativeButton = (onLeft || rightButtons.includes('maximize')) && this._window.can_maximize();
-        this._titlebarButton.visible = windowed && !nativeButton;
-        if (!this._titlebarButton.visible) return;
-
-        // SDL can keep dynamic resolution while its client-side titlebar has no maximize button.
-        // Place the extension's button next to the window controls in that case.
-        const [, width] = this._titlebarButton.get_preferred_width(-1);
-        const [, height] = this._titlebarButton.get_preferred_height(width);
+        const onLeft = left.split(',').includes('close');
+        const buttons = (onLeft ? left : right).split(',').filter(name => name === 'close' ||
+            (name === 'minimize' && this._window.can_minimize()) || (name === 'maximize' && this._window.can_maximize()));
+        // SDL's client-side decoration can omit controls advertised by the window manager.
+        // Keep both RDP actions available and position them beside any regular title-bar buttons.
+        const [, width] = this._titlebarControls.get_preferred_width(-1);
+        const [, height] = this._titlebarControls.get_preferred_height(width);
         const captionHeight = Math.max(height + 4, titlebarHeight);
-        const controls = (onLeft ? leftButtons : rightButtons).filter(name => name === 'minimize' || name === 'close');
-        const inset = 6 + controls.length * Math.max(width + 4, captionHeight - 2);
+        const inset = 6 + buttons.length * Math.max(26, captionHeight - 2);
         const offset = onLeft ? inset : frame.width - width - inset;
-        this._titlebarButton.set_position(frame.x + Math.max(0, offset),
+        this._titlebarControls.set_position(frame.x + Math.max(0, Math.min(offset, frame.width - width)),
             frame.y + Math.floor((captionHeight - height) / 2));
     }
 
@@ -365,9 +362,9 @@ export class WindowEffects {
         this._window = null;
         this._desktopWorkspace = this._returnWorkspace = null;
         this._glow?.destroy();
-        this._titlebarButton?.destroy();
+        this._titlebarControls?.destroy();
         this._controls?.destroy();
-        this._glow = this._titlebarButton = this._controls = null;
+        this._glow = this._titlebarControls = this._controls = null;
         this._glowGeometry = null;
     }
 

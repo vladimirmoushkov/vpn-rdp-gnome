@@ -11,6 +11,7 @@ app.connect('activate', () => {
     const label = new Gtk.Label({label: 'Enter only your VPN password. The app adds the six-digit code from GNOME Keyring.',
         wrap: true, xalign: 0});
     const password = new Gtk.PasswordEntry({placeholder_text: 'VPN password'});
+    const remember = new Gtk.CheckButton({label: 'Remember this password until I sign out'});
     const connect = new Gtk.Button({label: 'Connect', sensitive: false});
     connect.add_css_class('suggested-action');
     const cancel = new Gtk.Button({label: 'Cancel'});
@@ -19,17 +20,21 @@ app.connect('activate', () => {
     actions.append(connect);
     layout.append(label);
     layout.append(password);
+    layout.append(remember);
     layout.append(actions);
     window.set_child(layout);
     function submit() {
         const value = password.get_text();
-        if (value.length) {
-            print(value);
+        if (value.length && new TextEncoder().encode(value).length <= 1024) {
+            print(`${remember.active ? '1' : '0'}${value}`);
             password.set_text('');
             app.quit();
         }
     }
-    password.connect('changed', () => connect.sensitive = password.get_text().length > 0);
+    password.connect('changed', () => {
+        const size = new TextEncoder().encode(password.get_text()).length;
+        connect.sensitive = size > 0 && size <= 1024;
+    });
     password.connect('activate', submit);
     connect.connect('clicked', submit);
     cancel.connect('clicked', () => app.quit());

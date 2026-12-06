@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -11,44 +11,21 @@ use zeroize::Zeroizing;
 const TRUST_QUESTION: &str = "Do you trust the above certificate? (Y/T/N) ";
 pub const BROWSER_REDIRECT_PROMPT: &str = "Paste redirect URL here: ";
 
-pub struct EntraWebview {
-    child: Child,
-    directory: TempDir,
+pub fn entra_socket() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    // Keep the WebKit process alive until GNOME signs out, even if the RDP service restarts.
+    let started = run_entra_service("start");
+    started.then(|| runtime.join("vpn-rdp-entra/sign-in.sock"))
 }
 
-impl EntraWebview {
-    fn launch() -> Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("rdp-entra.")
-            .tempdir_in(crate::runtime_dir()?)?;
-        let child = Command::new("gjs")
-            .args(["-m", "/usr/lib/vpn-rdp-gnome/entra-webview.js", "--socket"])
-            .arg(directory.path().join("sign-in.sock"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Could not start the private Microsoft sign-in browser")?;
-        Ok(Self { child, directory })
-    }
-
-    pub fn socket(worker: &mut Option<Self>) -> Option<PathBuf> {
-        if worker
-            .as_mut()
-            .is_none_or(|current| !matches!(current.child.try_wait(), Ok(None)))
-        {
-            *worker = Self::launch().ok();
-        }
-        worker
-            .as_ref()
-            .map(|current| current.directory.path().join("sign-in.sock"))
-    }
-}
-
-impl Drop for EntraWebview {
-    fn drop(&mut self) {
-        crate::stop(&mut self.child);
-    }
+pub fn run_entra_service(action: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "--no-block", action, "vpn-rdp-entra.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 pub fn sdl_config(command: &mut Command) -> Result<Option<TempDir>> {

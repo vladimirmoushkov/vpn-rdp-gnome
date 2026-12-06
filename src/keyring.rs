@@ -55,12 +55,21 @@ pub enum Action {
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
+    /// Forget the VPN password remembered for the current desktop session.
+    ForgetSessionPassword {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        user: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Kind {
     TotpSeed,
     VpnPassword,
+    #[value(skip)]
+    SessionPassword,
 }
 
 impl Kind {
@@ -68,6 +77,7 @@ impl Kind {
         match self {
             Self::TotpSeed => "totp-seed",
             Self::VpnPassword => "vpn-password",
+            Self::SessionPassword => "vpn-session-password",
         }
     }
 }
@@ -91,17 +101,7 @@ pub fn run(action: Action) -> Result<()> {
             let encoded = Zeroizing::new(BASE32_NOPAD.encode(&key));
             let value = Zeroizing::new(format!("{}:{period}:{}", algorithm.name(), *encoded));
             forget(&profile, Kind::VpnPassword)?;
-            let mut command = tool("store", &profile, kind)?;
-            let mut child = command.stdin(Stdio::piped()).spawn()?;
-            child
-                .stdin
-                .take()
-                .context("Could not open the keyring input pipe")?
-                .write_all(value.as_bytes())?;
-            ensure!(
-                child.wait()?.success(),
-                "GNOME Keyring could not save the seed"
-            );
+            store(tool("store", &profile, kind)?, value.as_bytes())?;
             println!("Saved in GNOME Keyring");
         }
         Action::Status { profile, kind } => {
@@ -118,6 +118,61 @@ pub fn run(action: Action) -> Result<()> {
             forget(&profile, kind)?;
             println!("Saved credential removed");
         }
+        Action::ForgetSessionPassword { profile, user } => {
+            forget_session_password(&profile, &user)?;
+            println!("Remembered VPN password removed");
+        }
+    }
+    Ok(())
+}
+
+fn store(mut command: Command, value: &[u8]) -> Result<()> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("Could not open the keyring input pipe")?
+        .write_all(value)?;
+    ensure!(
+        child.wait()?.success(),
+        "GNOME Keyring could not save the credential"
+    );
+    Ok(())
+}
+
+fn session_tool(action: &str, profile: &Path, user: &str) -> Result<Command> {
+    let mut command = tool(action, profile, Kind::SessionPassword)?;
+    let account = format!("{:x}", Sha256::digest(user.as_bytes()));
+    command.args(["account", &account]);
+    Ok(command)
+}
+
+pub fn session_password(profile: &Path, user: &str) -> Result<Option<Zeroizing<String>>> {
+    let Some(value) = read_value(session_tool("lookup", profile, user)?)? else {
+        return Ok(None);
+    };
+    let value = std::str::from_utf8(&value).context("Invalid remembered VPN password")?;
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    validate_password(value)?;
+    Ok(Some(Zeroizing::new(value.to_owned())))
+}
+
+pub fn remember_password(profile: &Path, user: &str, password: &str) -> Result<()> {
+    store(session_tool("store", profile, user)?, password.as_bytes())
+}
+
+pub fn forget_session_password(profile: &Path, user: &str) -> Result<()> {
+    if read_value(session_tool("lookup", profile, user)?)?.is_some() {
+        let result = session_tool("clear", profile, user)?.output()?;
+        ensure!(
+            result.status.success()
+                || read_value(session_tool("lookup", profile, user)?)?.is_none(),
+            "GNOME Keyring could not remove the remembered VPN password"
+        );
     }
     Ok(())
 }
@@ -145,7 +200,25 @@ fn tool(action: &str, profile: &Path, kind: Kind) -> Result<Command> {
     let mut command = Command::new("secret-tool");
     command.arg(action);
     if action == "store" {
-        command.arg("--label=VPN RDP GNOME TOTP seed");
+        if matches!(kind, Kind::SessionPassword) {
+            let bus = zbus::blocking::Connection::session()?;
+            let secrets = zbus::blocking::Proxy::new(
+                &bus,
+                "org.freedesktop.secrets",
+                "/org/freedesktop/secrets",
+                "org.freedesktop.Secret.Service",
+            )?;
+            let session: zbus::zvariant::OwnedObjectPath =
+                secrets.call("ReadAlias", &("session",))?;
+            ensure!(
+                session.as_str() != "/",
+                "GNOME Keyring has no session collection"
+            );
+            command.arg(format!("--collection={session}"));
+            command.arg("--label=VPN RDP GNOME session password");
+        } else {
+            command.arg("--label=VPN RDP GNOME TOTP seed");
+        }
     }
     command.args([
         "application",
@@ -208,7 +281,11 @@ pub fn lookup(profile: &Path) -> Result<Option<Seed>> {
 }
 
 fn value(profile: &Path, kind: Kind) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    let output = tool("lookup", profile, kind)?
+    read_value(tool("lookup", profile, kind)?)
+}
+
+fn read_value(mut command: Command) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let output = command
         .output()
         .context("Could not contact GNOME Keyring")?;
     let value = Zeroizing::new(output.stdout);

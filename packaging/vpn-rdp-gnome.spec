@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.6
+Version:        0.5.7
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -34,6 +34,7 @@ sh packaging/stage.sh "%{buildroot}" target/release/vpn-rdp-gnome build/freerdp 
 %check
 sh packaging/cargo.sh test --release --locked
 python3 -B packaging/test_hosts.py
+python3 -B packaging/test_entra.py build/freerdp/client/common/xdg-aad-helper/xdg-aad-helper.py
 glib-compile-schemas --strict --dry-run extension/schemas
 desktop-file-validate packaging/*.desktop
 
@@ -43,6 +44,7 @@ desktop-file-validate packaging/*.desktop
 %{_bindir}/vpn-rdp-gnome
 %{_prefix}/lib/vpn-rdp-gnome/
 %{_prefix}/lib/systemd/user/vpn-rdp-gnome.service
+%{_prefix}/lib/systemd/user/vpn-rdp-entra.service
 %{_datadir}/gnome-shell/extensions/vpn-rdp-gnome@vladimirmoushkov.github.io/
 %{_datadir}/dbus-1/services/io.github.vladimirmoushkov.VpnRdpGnome.service
 %{_datadir}/applications/io.github.vladimirmoushkov.VpnRdpGnome.Settings.desktop
@@ -50,6 +52,11 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sun Dec 06 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.7-1
+- Reuse Microsoft sign-in silently with the desktop HTTPS callback.
+- Remember the VPN password for the GNOME session when requested.
+- Improve Remote Desktop window controls and connection notifications.
+
 * Sun Dec 06 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.6-1
 - Forward Alt+Shift to the focused RDP session and disable FreeRDP's default typing shortcuts.
 - Improve VPN endpoint failover and stop retrying a rejected authenticator code.
