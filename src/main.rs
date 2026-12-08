@@ -352,6 +352,7 @@ fn vpn_check(
     let baseline = default_routes()?;
     let runtime = runtime_dir()?;
     let profile = import.prepare(Some(&runtime))?;
+    profile.verify_server_dns(|| CANCELLED.load(Ordering::Relaxed))?;
     profile.import(true)?;
 
     let result = (|| {

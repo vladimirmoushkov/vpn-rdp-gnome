@@ -3,15 +3,32 @@ use ipnet::IpNet;
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 pub struct Profile {
     workspace: TempDir,
     pub uuid: String,
+    remote_hosts: Vec<String>,
 }
+
+#[derive(Debug)]
+pub struct ServerNameUnresolved;
+
+impl std::fmt::Display for ServerNameUnresolved {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The VPN server hostname could not be resolved. Check your DNS and the server address in the OpenVPN profile.")
+    }
+}
+
+impl std::error::Error for ServerNameUnresolved {}
+
+static LAST_DNS_CACHE_FLUSH: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[derive(Serialize)]
 struct Route {
@@ -68,14 +85,174 @@ impl Profile {
             }
         }
         let input = File::open(source).context("Could not read the OpenVPN profile")?;
-        stage_profile(BufReader::new(input), workspace.path())?;
+        let remote_hosts = stage_profile(BufReader::new(input), workspace.path())?;
         let options_file = private_file(&workspace.path().join("options.json"))?;
         serde_json::to_writer(options_file, &options)?;
         fs::write(
             workspace.path().join("import.js"),
             include_str!("import.js"),
         )?;
-        Ok(Self { workspace, uuid })
+        Ok(Self {
+            workspace,
+            uuid,
+            remote_hosts,
+        })
+    }
+
+    pub fn verify_server_dns(&self, cancelled: impl Fn() -> bool) -> Result<()> {
+        self.verify_server_dns_with_recovery(
+            Path::new("getent"),
+            Path::new("resolvectl"),
+            systemd_stub_active(),
+            cancelled,
+        )
+    }
+
+    fn verify_server_dns_with_recovery(
+        &self,
+        resolver: &Path,
+        resolved: &Path,
+        systemd_stub: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let result = self.verify_server_dns_with(resolver, &cancelled);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<ServerNameUnresolved>())
+            && systemd_stub
+            && self.refresh_stale_dns_cache(resolved, &cancelled)?
+        {
+            return self.verify_server_dns_with(resolver, cancelled);
+        }
+        result
+    }
+
+    fn refresh_stale_dns_cache(
+        &self,
+        resolver: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut fresh_answer = false;
+        for host in &self.remote_hosts {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let child = match Command::new(resolver)
+                .args(["--cache=no", "--legend=no", "query", "--", host])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => return Ok(false),
+            };
+            let result =
+                crate::wait_for_sign_in(child, || cancelled() || Instant::now() >= deadline);
+            ensure!(!cancelled(), "VPN sign-in cancelled");
+            if result.is_ok_and(|status| status.success()) {
+                fresh_answer = true;
+                break;
+            }
+        }
+        if !fresh_answer {
+            return Ok(false);
+        }
+
+        // Flush only after an uncached lookup succeeds, and limit system-wide cache
+        // changes if the configured resolver still cannot use the fresh answer.
+        let mut last = LAST_DNS_CACHE_FLUSH.lock().unwrap();
+        if last.is_some_and(|time| time.elapsed() < Duration::from_secs(300)) {
+            return Ok(false);
+        }
+        let child = match Command::new(resolver)
+            .arg("flush-caches")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return Ok(false),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = crate::wait_for_sign_in(child, || cancelled() || Instant::now() >= deadline);
+        ensure!(!cancelled(), "VPN sign-in cancelled");
+        if result.is_ok_and(|status| status.success()) {
+            *last = Some(Instant::now());
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn verify_server_dns_with(&self, resolver: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+        if self.remote_hosts.is_empty()
+            || self.remote_hosts.len() > 8
+            || self
+                .remote_hosts
+                .iter()
+                .any(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
+        {
+            return Ok(());
+        }
+
+        let mut checks = Vec::new();
+        for host in &self.remote_hosts {
+            match Command::new(resolver)
+                .args(["hosts", "--", host])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => checks.push(child),
+                Err(_) => {
+                    for mut child in checks {
+                        if matches!(child.try_wait(), Ok(None)) {
+                            crate::stop(&mut child);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if cancelled() {
+                break Err(anyhow::anyhow!("VPN sign-in cancelled"));
+            }
+            let mut pending = false;
+            let mut available = false;
+            for child in &mut checks {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => available = true,
+                    // Exit code 2 means the resolver could not find this name.
+                    Ok(Some(status)) if status.code() == Some(2) => {}
+                    Ok(Some(_)) | Err(_) => available = true,
+                    Ok(None) => pending = true,
+                }
+            }
+            if available {
+                break Ok(());
+            }
+            if !pending {
+                break Err(ServerNameUnresolved.into());
+            }
+            if Instant::now() >= deadline {
+                // A slow resolver is left to OpenVPN rather than rejecting a usable profile.
+                break Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        for mut child in checks {
+            if matches!(child.try_wait(), Ok(None)) {
+                crate::stop(&mut child);
+            }
+        }
+        result
     }
 
     pub fn import(&self, register: bool) -> Result<()> {
@@ -95,6 +272,16 @@ impl Profile {
     }
 }
 
+fn systemd_stub_active() -> bool {
+    fs::read_to_string("/etc/resolv.conf").is_ok_and(|config| {
+        config.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("nameserver")
+                && matches!(fields.next(), Some("127.0.0.53" | "127.0.0.54"))
+        })
+    })
+}
+
 fn private_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -103,9 +290,11 @@ fn private_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-fn stage_profile(input: impl BufRead, directory: &Path) -> Result<()> {
+fn stage_profile(input: impl BufRead, directory: &Path) -> Result<Vec<String>> {
     let mut profile = private_file(&directory.join("profile.ovpn"))?;
     let mut inline: Option<(String, File)> = None;
+    let mut remote_hosts = Vec::new();
+    let mut check_dns = true;
     for (index, raw) in input.lines().enumerate() {
         let raw = raw?;
         let line = raw.trim();
@@ -145,6 +334,17 @@ fn stage_profile(input: impl BufRead, directory: &Path) -> Result<()> {
         };
         let option = option.trim_start_matches('-');
         match option {
+            "remote" => {
+                if let Some(host) = args.first() {
+                    remote_hosts.push(host.clone());
+                }
+                writeln!(profile, "{raw}")?;
+            }
+            // A proxy or randomized remote name can resolve differently from the base host.
+            "http-proxy" | "socks-proxy" | "remote-random-hostname" => {
+                check_dns = false;
+                writeln!(profile, "{raw}")?;
+            }
             // NetworkManager maintains reachability of the OpenVPN peer. Its
             // importer cannot represent these OpenVPN-specific route tokens.
             "route" | "route-ipv6" | "redirect-gateway" | "redirect-private" => continue,
@@ -179,7 +379,7 @@ fn stage_profile(input: impl BufRead, directory: &Path) -> Result<()> {
         }
     }
     ensure!(inline.is_none(), "Unclosed inline OpenVPN block");
-    Ok(())
+    Ok(if check_dns { remote_hosts } else { Vec::new() })
 }
 
 #[cfg(test)]
@@ -203,6 +403,126 @@ mod tests {
             fs::metadata(key).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn records_remote_hosts_without_changing_the_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let original =
+            b"client\nremote vpn.example.invalid 1194 udp\nremote backup.example.invalid\n";
+        let hosts = stage_profile(&original[..], directory.path()).unwrap();
+        assert_eq!(hosts, ["vpn.example.invalid", "backup.example.invalid"]);
+        assert_eq!(
+            fs::read(directory.path().join("profile.ovpn")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn leaves_proxy_and_randomized_host_resolution_to_openvpn() {
+        for option in [
+            "http-proxy proxy.example.invalid 8080",
+            "socks-proxy proxy.example.invalid",
+            "remote-random-hostname",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let original = format!("client\nremote vpn.example.invalid\n{option}\n");
+            let hosts = stage_profile(original.as_bytes(), directory.path()).unwrap();
+            assert!(hosts.is_empty());
+            assert_eq!(
+                fs::read_to_string(directory.path().join("profile.ovpn")).unwrap(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn dns_failure_is_fast_and_falls_back_to_another_remote() {
+        let directory = tempfile::tempdir().unwrap();
+        let resolver = directory.path().join("resolver");
+        fs::write(
+            &resolver,
+            "#!/bin/sh\ncase \"$3\" in good.example) exit 0;; *) exit 2;; esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&resolver, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut profile = Profile {
+            workspace: tempfile::tempdir().unwrap(),
+            uuid: String::new(),
+            remote_hosts: vec!["missing.example".into()],
+        };
+        let started = Instant::now();
+        assert!(
+            profile
+                .verify_server_dns_with(&resolver, || false)
+                .unwrap_err()
+                .is::<ServerNameUnresolved>()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        profile.remote_hosts.push("good.example".into());
+        assert!(profile.verify_server_dns_with(&resolver, || false).is_ok());
+        profile.remote_hosts = vec!["192.0.2.1".into()];
+        assert!(
+            profile
+                .verify_server_dns_with(Path::new("/no/such/resolver"), || false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn recovers_only_when_an_uncached_dns_lookup_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let resolver = directory.path().join("getent");
+        let resolved = directory.path().join("resolvectl");
+        let marker = directory.path().join("flushed");
+        let profile = Profile {
+            workspace: tempfile::tempdir().unwrap(),
+            uuid: String::new(),
+            remote_hosts: vec!["vpn.example.invalid".into()],
+        };
+        let getent = format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 0; else exit 2; fi\n",
+            marker.display()
+        );
+        let script = |query_status| {
+            format!(
+                "#!/bin/sh\ncase \"$1\" in --cache=no) exit {query_status};; flush-caches) echo flushed >> '{}' ; exit 0;; esac\n",
+                marker.display()
+            )
+        };
+        fs::write(&resolver, getent).unwrap();
+        fs::set_permissions(&resolver, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&resolved, script(1)).unwrap();
+        fs::set_permissions(&resolved, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            profile
+                .verify_server_dns_with_recovery(&resolver, &resolved, true, || false)
+                .unwrap_err()
+                .is::<ServerNameUnresolved>()
+        );
+        assert!(!marker.exists());
+        fs::write(&resolved, script(0)).unwrap();
+        assert!(
+            profile
+                .verify_server_dns_with_recovery(&resolver, &resolved, false, || false)
+                .unwrap_err()
+                .is::<ServerNameUnresolved>()
+        );
+        assert!(!marker.exists());
+        assert!(
+            profile
+                .verify_server_dns_with_recovery(&resolver, &resolved, true, || false)
+                .is_ok()
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "flushed\n");
+        fs::remove_file(&marker).unwrap();
+        assert!(
+            profile
+                .verify_server_dns_with_recovery(&resolver, &resolved, true, || false)
+                .unwrap_err()
+                .is::<ServerNameUnresolved>()
+        );
+        assert!(!marker.exists());
     }
 
     #[test]

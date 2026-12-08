@@ -272,7 +272,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
     const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in',
-        description: 'For work accounts, enter the VPN password and a code from a separate authenticator. You can save a TOTP seed for other profiles and enter the password at sign-in.'});
+        description: 'You can use a separate authenticator or save a TOTP seed. The password prompt can remember the password in GNOME Keyring.'});
     vpn.add(connection);
     vpn.add(keyring);
     window.add(vpn);
@@ -303,7 +303,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     toggle(keyring, settings, 'use-keyring', 'Use saved TOTP seed');
 
     const oldPassword = new Adw.ActionRow({title: 'Remembered VPN password',
-        subtitle: 'Removes the password for this GNOME login and any copy saved by an older version.'});
+        subtitle: 'Stored in GNOME Keyring. Remove it to enter a different password.'});
     oldPassword.add_suffix(button('Remove', async widget => {
         const path = settings.get_string('profile');
         if (!path.startsWith('/')) {
@@ -313,7 +313,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
         widget.sensitive = false;
         try {
             await callKeyring(binary, ['forget', '--profile', path, '--kind', 'vpn-password'], null);
-            const title = await callKeyring(binary, ['forget-session-password', '--profile', path,
+            const title = await callKeyring(binary, ['forget-password', '--profile', path,
                 `--user=${settings.get_string('vpn-user').trim()}`], null);
             window.add_toast(new Adw.Toast({title}));
         } catch (error) {

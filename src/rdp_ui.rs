@@ -159,6 +159,12 @@ pub fn review_certificate(
 pub fn monitor(output: impl Read, mut on_line: impl FnMut(&str)) {
     let mut reader = BufReader::new(output);
     let mut line = Zeroizing::new(Vec::new());
+    let mut overlong = false;
+    let mut emit = |bytes: &[u8]| {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            on_line(text.trim_end_matches('\r'));
+        }
+    };
     while let Ok(bytes) = reader.fill_buf() {
         if bytes.is_empty() {
             break;
@@ -166,26 +172,42 @@ pub fn monitor(output: impl Read, mut on_line: impl FnMut(&str)) {
         let length = bytes.len();
         for &byte in bytes {
             if byte == b'\n' {
-                if let Ok(text) = std::str::from_utf8(&line) {
-                    let text = text.trim_end_matches('\r');
-                    on_line(text);
+                if !overlong {
+                    emit(&line);
                 }
                 zeroize::Zeroize::zeroize(&mut *line);
-            } else if line.len() < 16_384 {
-                line.push(byte);
-                if line.as_slice() == TRUST_QUESTION.as_bytes() {
-                    on_line(TRUST_QUESTION);
+                overlong = false;
+            } else if !overlong {
+                if line.len() == 16_384 {
                     zeroize::Zeroize::zeroize(&mut *line);
+                    overlong = true;
+                } else {
+                    line.push(byte);
+                    if line.as_slice() == TRUST_QUESTION.as_bytes() {
+                        emit(&line);
+                        zeroize::Zeroize::zeroize(&mut *line);
+                    }
                 }
             }
         }
         reader.consume(length);
+    }
+    if !line.is_empty() && !overlong {
+        emit(&line);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_reads_last_line_even_when_freerdp_exits_without_a_newline() {
+        let output = format!("{}\n{}\nlast error", "x".repeat(16_385), TRUST_QUESTION);
+        let mut lines = Vec::new();
+        monitor(output.as_bytes(), |line| lines.push(line.to_owned()));
+        assert_eq!(lines, [TRUST_QUESTION, "", "last error"]);
+    }
 
     #[test]
     fn review_uses_new_fingerprint_only_for_the_configured_server() {

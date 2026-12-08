@@ -11,7 +11,8 @@ app.connect('activate', () => {
     const label = new Gtk.Label({label: 'Enter only your VPN password. The app adds the six-digit code from GNOME Keyring.',
         wrap: true, xalign: 0});
     const password = new Gtk.PasswordEntry({placeholder_text: 'VPN password'});
-    const remember = new Gtk.CheckButton({label: 'Remember this password until I sign out'});
+    const remember = new Gtk.CheckButton({label: 'Remember this password in GNOME Keyring',
+        active: true});
     const connect = new Gtk.Button({label: 'Connect', sensitive: false});
     connect.add_css_class('suggested-action');
     const cancel = new Gtk.Button({label: 'Cancel'});

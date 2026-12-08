@@ -12,8 +12,9 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -125,6 +126,36 @@ mod target_tests {
         assert_eq!(identity, "fd00::123");
         assert_eq!(IpNet::from(endpoints[0].ip()).to_string(), "fd00::123/128");
         assert!(desktop_target("", Some("127.0.0.1".parse().unwrap()), 3389).is_err());
+    }
+
+    #[test]
+    fn sign_in_failure_takes_precedence_over_freerdp_fallback() {
+        let token =
+            "[freerdp:client_common_get_access_token] Server unwilling to provide access token";
+        let denied = "[freerdp:freerdp_common_context] ERRCONNECT_ACCESS_DENIED [0x00020016]";
+        for lines in [
+            [token, denied, crate::rdp_ui::BROWSER_REDIRECT_PROMPT],
+            [denied, crate::rdp_ui::BROWSER_REDIRECT_PROMPT, token],
+        ] {
+            let failure = lines
+                .into_iter()
+                .filter_map(|line| match desktop_event(line) {
+                    Some(DesktopEvent::StartupFailed(failure)) => Some(failure),
+                    _ => None,
+                })
+                .max_by_key(|failure| failure.priority())
+                .unwrap();
+            assert_eq!(
+                failure.message(),
+                "Microsoft declined the Remote Desktop sign-in token request."
+            );
+        }
+        assert!(
+            desktop_event(
+                "[freerdp:client_common_get_access_token] [status message] private response"
+            )
+            .is_none()
+        );
     }
 }
 
@@ -513,7 +544,7 @@ struct RemoteDesktop {
     approved_certificate: Option<bool>,
     certificate_denied: bool,
     needs_system_browser: bool,
-    sign_in_failure: Option<&'static str>,
+    startup_failure: Option<DesktopFailure>,
     stopped: Arc<AtomicBool>,
     _sdl_config: Option<tempfile::TempDir>,
 }
@@ -553,9 +584,35 @@ enum DesktopEvent {
     SystemBrowserRequired,
     CertificateAnswer(Option<bool>),
     SignInProgress(&'static str),
-    SignInFailed(&'static str),
+    StartupFailed(DesktopFailure),
     DesktopReady,
     SignedIn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopFailure {
+    FreeRdp(&'static str),
+    BrowserPrompt,
+    Entra(&'static str),
+}
+
+impl DesktopFailure {
+    fn priority(self) -> u8 {
+        match self {
+            Self::FreeRdp(_) => 0,
+            Self::BrowserPrompt => 1,
+            Self::Entra(_) => 2,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::FreeRdp(message) | Self::Entra(message) => message,
+            Self::BrowserPrompt => {
+                "FreeRDP could not finish Microsoft sign-in through its browser helper."
+            }
+        }
+    }
 }
 
 impl RemoteDesktop {
@@ -581,11 +638,16 @@ impl RemoteDesktop {
                 Some(DesktopEvent::SignInProgress(message)) if !self.ready => {
                     notify(status, message);
                 }
-                Some(DesktopEvent::SignInFailed(message))
-                    if !self.ready && self.sign_in_failure.is_none() =>
+                Some(DesktopEvent::StartupFailed(failure))
+                    if !self.ready
+                        && self
+                            .startup_failure
+                            .is_none_or(|current| failure.priority() > current.priority()) =>
                 {
-                    self.sign_in_failure = Some(message);
-                    notify(status, message);
+                    self.startup_failure = Some(failure);
+                    if matches!(failure, DesktopFailure::Entra(_)) {
+                        notify(status, failure.message());
+                    }
                 }
                 Some(DesktopEvent::DesktopReady | DesktopEvent::SignedIn) => {
                     self.ready |= matches!(event, Some(DesktopEvent::DesktopReady));
@@ -622,7 +684,7 @@ impl RemoteDesktop {
                     && settings.review_certificate
                     && self.certificate_denied
                     && !self.ready
-                    && self.sign_in_failure.is_none() =>
+                    && !self.signed_in =>
             {
                 Some(DesktopStage::ReviewCertificate)
             }
@@ -633,15 +695,13 @@ impl RemoteDesktop {
         }
     }
 
-    fn exit_message(&self, success: bool) -> &'static str {
-        if self.ready {
-            if success {
+    fn exit_message(&self, exit: Option<ExitStatus>) -> String {
+        let message = if self.ready {
+            if exit.is_some_and(|status| status.success()) {
                 "Remote Desktop closed. The VPN is still connected."
             } else {
                 "Remote Desktop disconnected. The VPN is still connected."
             }
-        } else if let Some(message) = self.sign_in_failure {
-            message
         } else if self.stage == DesktopStage::ReviewCertificate {
             if self.approved_certificate.is_none() {
                 "Could not read the Remote Desktop certificate for review. The VPN is still connected."
@@ -650,9 +710,12 @@ impl RemoteDesktop {
             }
         } else if self.certificate_denied {
             "FreeRDP rejected the Remote Desktop certificate. Verify it before connecting."
+        } else if let Some(failure) = self.startup_failure {
+            failure.message()
         } else {
-            "FreeRDP ended before opening the Windows desktop. The VPN is still connected."
-        }
+            return freerdp_exit_message(exit);
+        };
+        message.into()
     }
 }
 
@@ -707,6 +770,13 @@ fn run_session(
                 continue;
             }
             Err(_) if cancelled() => return Ok(()),
+            Err(error)
+                if (login || recovering) && error.is::<crate::profile::ServerNameUnresolved>() =>
+            {
+                notify(status, format!("{error} Retrying shortly…"));
+                retry_at = Instant::now() + Duration::from_secs(15);
+                continue;
+            }
             Err(error) => return Err(error),
         };
         // An open request from the previous tunnel expires with that tunnel.
@@ -719,7 +789,7 @@ fn run_session(
             state.vpn = "connected";
             state.rdp = "closed";
             state.message = if vpn.remember_failed {
-                "VPN connected. GNOME Keyring could not remember your password for this login."
+                "VPN connected. GNOME Keyring could not remember your password."
             } else if recovering {
                 "VPN restored. Connect RDP when the Windows PC is available."
             } else {
@@ -830,14 +900,37 @@ fn connect_vpn(
         Some(&settings.vpn_user),
         Some(&runtime_dir()?),
     )?;
-    profile.import(true)?;
-    let profile = Registered(profile);
-    let (credential, remember) = if settings.use_keyring {
+    let (saved_sign_in, remember_failed, retry_without_prompt) = if settings.use_keyring {
         credential_with_saved_code(settings, status, cancelled)?
     } else {
-        (None, None)
+        (None, false, true)
     };
     ensure!(!cancelled(), "VPN sign-in cancelled");
+    notify(status, "Checking the VPN server name…");
+    if let Err(error) = profile.verify_server_dns(cancelled) {
+        if error.is::<crate::profile::ServerNameUnresolved>() && !retry_without_prompt {
+            let message = if remember_failed {
+                format!("{error} GNOME Keyring also could not remember the VPN password.")
+            } else {
+                error.to_string()
+            };
+            return Err(anyhow::anyhow!(message));
+        }
+        return Err(error);
+    }
+    notify(status, "Preparing the VPN connection…");
+    profile.import(true)?;
+    let profile = Registered(profile);
+    let used_saved_code = saved_sign_in.is_some();
+    let credential = if let Some((password, seed)) = saved_sign_in {
+        notify(status, "Preparing a fresh VPN authenticator code…");
+        let mut credential = Zeroizing::new(String::with_capacity(password.len() + 6));
+        credential.push_str(&password);
+        credential.push_str(&seed.fresh_code(cancelled)?);
+        Some(credential)
+    } else {
+        None
+    };
     notify(
         status,
         if credential.is_some() {
@@ -847,15 +940,24 @@ fn connect_vpn(
         },
     );
     let result = vpn_sign_in::activate(&profile.0.uuid, credential, cancelled);
-    if matches!(&result, Err(error) if error.is::<vpn_sign_in::CredentialsRejected>())
-        && settings.use_keyring
+    if result.is_err() && background && retry_without_prompt && !cancelled() && !network_available()
     {
-        let _ = keyring::forget_session_password(&settings.profile, &settings.vpn_user);
-    }
-    if result.is_err() && background && !cancelled() && !network_available() {
         return Ok(None);
     }
-    result?;
+    if let Err(error) = result {
+        let mut message = error.to_string();
+        if error.is::<vpn_sign_in::CredentialsRejected>() && used_saved_code && retry_without_prompt
+        {
+            message.push_str(" To replace the saved password, remove it in VPN Preferences.");
+        }
+        if remember_failed {
+            message.push_str(" GNOME Keyring could not remember the VPN password.");
+        }
+        if message != error.to_string() {
+            return Err(error.context(message));
+        }
+        return Err(error);
+    }
     notify(
         status,
         "VPN authenticated. Verifying the split-tunnel routes…",
@@ -865,9 +967,6 @@ fn connect_vpn(
         !interface_owns_default(&interface)?,
         "The VPN installed a default route and was closed."
     );
-    let remember_failed = remember.is_some_and(|password| {
-        keyring::remember_password(&settings.profile, &settings.vpn_user, &password).is_err()
-    });
     Ok(Some(VpnTunnel {
         profile,
         interface,
@@ -954,11 +1053,15 @@ fn watch_vpn(
                             Err(error) => set_desktop(status, "closed", error.to_string()),
                         }
                     } else {
-                        set_desktop(
-                            status,
-                            "closed",
-                            client.exit_message(exit.is_some_and(|result| result.success())),
-                        );
+                        let message = client.exit_message(exit);
+                        if !client.ready {
+                            if let Some(exit) = exit {
+                                eprintln!("FreeRDP startup ({exit}) — {message}");
+                            } else {
+                                eprintln!("FreeRDP startup — {message}");
+                            }
+                        }
+                        set_desktop(status, "closed", message);
                         desktop = None;
                     }
                 }
@@ -1167,7 +1270,7 @@ fn open_desktop(
         approved_certificate: None,
         certificate_denied: false,
         needs_system_browser: false,
-        sign_in_failure: None,
+        startup_failure: None,
         stopped,
         _sdl_config: sdl_config,
     })
@@ -1176,12 +1279,14 @@ fn open_desktop(
 fn desktop_event(line: &str) -> Option<DesktopEvent> {
     match line {
         "[vpn-rdp-entra] system-browser-required" => Some(DesktopEvent::SystemBrowserRequired),
-        "[vpn-rdp-entra] private-unavailable" => Some(DesktopEvent::SignInFailed(
-            "Private Microsoft sign-in is unavailable. Try again or turn off Reuse Microsoft sign-in to use your browser.",
-        )),
-        "[vpn-rdp-entra] load-failed" => Some(DesktopEvent::SignInFailed(
+        "[vpn-rdp-entra] private-unavailable" => {
+            Some(DesktopEvent::StartupFailed(DesktopFailure::Entra(
+                "Private Microsoft sign-in is unavailable. Try again or turn off Reuse Microsoft sign-in to use your browser.",
+            )))
+        }
+        "[vpn-rdp-entra] load-failed" => Some(DesktopEvent::StartupFailed(DesktopFailure::Entra(
             "Could not load Microsoft sign-in. Check the connection and try again.",
-        )),
+        ))),
         "[vpn-rdp-entra] session-check" => Some(DesktopEvent::SignInProgress(
             "Checking your saved Microsoft sign-in…",
         )),
@@ -1197,18 +1302,22 @@ fn desktop_event(line: &str) -> Option<DesktopEvent> {
         "[vpn-rdp-entra] browser-returned" => Some(DesktopEvent::SignInProgress(
             "Microsoft sign-in returned. Waiting for the Windows desktop…",
         )),
-        "[vpn-rdp-entra] browser-launch-failed" => Some(DesktopEvent::SignInFailed(
-            "Could not open a web browser. Check the GNOME default browser, then try again.",
+        "[vpn-rdp-entra] browser-launch-failed" => {
+            Some(DesktopEvent::StartupFailed(DesktopFailure::Entra(
+                "Could not open a web browser. Check the GNOME default browser, then try again.",
+            )))
+        }
+        "[vpn-rdp-entra] browser-timeout" => Some(DesktopEvent::StartupFailed(
+            DesktopFailure::Entra("Microsoft sign-in timed out. Choose Connect RDP to try again."),
         )),
-        "[vpn-rdp-entra] browser-timeout" => Some(DesktopEvent::SignInFailed(
-            "Microsoft sign-in timed out. Choose Connect RDP to try again.",
-        )),
-        "[vpn-rdp-entra] browser-denied" => Some(DesktopEvent::SignInFailed(
-            "Microsoft sign-in was cancelled or denied. The VPN is still connected.",
-        )),
-        crate::rdp_ui::BROWSER_REDIRECT_PROMPT => Some(DesktopEvent::SignInFailed(
-            "FreeRDP could not use browser sign-in. Check the installed Entra helper.",
-        )),
+        "[vpn-rdp-entra] browser-denied" => {
+            Some(DesktopEvent::StartupFailed(DesktopFailure::Entra(
+                "Microsoft sign-in was cancelled or denied. The VPN is still connected.",
+            )))
+        }
+        crate::rdp_ui::BROWSER_REDIRECT_PROMPT => {
+            Some(DesktopEvent::StartupFailed(DesktopFailure::BrowserPrompt))
+        }
         "[freerdp:tls_verify_certificate] No certificate stored, automatically denying." => {
             Some(DesktopEvent::CertificateDenied)
         }
@@ -1216,7 +1325,81 @@ fn desktop_event(line: &str) -> Option<DesktopEvent> {
             Some(DesktopEvent::DesktopReady)
         }
         _ if is_logon(line) => Some(DesktopEvent::SignedIn),
+        _ => freerdp_startup_failure(line).map(DesktopEvent::StartupFailed),
+    }
+}
+
+fn freerdp_startup_failure(line: &str) -> Option<DesktopFailure> {
+    let (_, message) = line.strip_prefix("[freerdp:")?.split_once("] ")?;
+    let entra_failure = match message {
+        "aad-auth-helper: navigate failed: invalid_redirect"
+        | "[aad-auth] authentication failed, could not find code parameter" => {
+            Some("FreeRDP could not verify the Microsoft sign-in response. Try Connect RDP again.")
+        }
+        "aad-auth-helper: hello handshake failed" => {
+            Some("FreeRDP could not start its Microsoft sign-in helper.")
+        }
+        "access token request failed" | "nonce request failed" => {
+            Some("FreeRDP could not complete its request to Microsoft sign-in.")
+        }
+        message if message.starts_with("Server unwilling to provide access token") => {
+            Some("Microsoft declined the Remote Desktop sign-in token request.")
+        }
         _ => None,
+    };
+    if let Some(message) = entra_failure {
+        return Some(DesktopFailure::Entra(message));
+    }
+
+    let (name, _) = message.split_once(" [0x")?;
+    let message = match name {
+        "ERRCONNECT_AUTHENTICATION_FAILED"
+        | "ERRCONNECT_LOGON_FAILURE"
+        | "ERRCONNECT_WRONG_PASSWORD" => {
+            "Remote Desktop sign-in failed. Check the Windows account and sign-in method."
+        }
+        "ERRCONNECT_ACCESS_DENIED"
+        | "ERRCONNECT_INSUFFICIENT_PRIVILEGES"
+        | "ERRCONNECT_LOGON_TYPE_NOT_GRANTED"
+        | "ERRINFO_SERVER_DENIED_CONNECTION"
+        | "ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES" => {
+            "Remote Desktop access was denied during sign-in."
+        }
+        "ERRCONNECT_DNS_ERROR" | "ERRCONNECT_DNS_NAME_NOT_FOUND" => {
+            "FreeRDP could not resolve the Remote Desktop server name."
+        }
+        "ERRCONNECT_CONNECT_FAILED"
+        | "ERRCONNECT_CONNECT_TRANSPORT_FAILED"
+        | "ERRCONNECT_MCS_CONNECT_INITIAL_ERROR" => {
+            "The connection to the Windows desktop was interrupted during startup."
+        }
+        "ERRCONNECT_TLS_CONNECT_FAILED" => {
+            "FreeRDP could not establish a secure connection to Windows."
+        }
+        "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" => {
+            "FreeRDP and Windows could not agree on the connection security settings."
+        }
+        "ERRCONNECT_CONNECT_CANCELLED" => "Remote Desktop startup was cancelled.",
+        _ => return None,
+    };
+    Some(DesktopFailure::FreeRdp(message))
+}
+
+fn freerdp_exit_message(exit: Option<ExitStatus>) -> String {
+    match exit.and_then(|status| status.code()) {
+        Some(128) => "FreeRDP rejected the Remote Desktop launch options.".into(),
+        Some(code) => format!(
+            "FreeRDP closed before opening the Windows desktop (exit code {code}). The VPN is still connected."
+        ),
+        None => match exit.and_then(|status| status.signal()) {
+            Some(signal) => {
+                format!("FreeRDP was stopped before the desktop opened (signal {signal}).")
+            }
+            None => {
+                "FreeRDP closed before opening the Windows desktop. The VPN is still connected."
+                    .into()
+            }
+        },
     }
 }
 
@@ -1234,7 +1417,7 @@ fn credential_with_saved_code(
     settings: &Settings,
     status: &Mutex<State>,
     cancelled: impl Fn() -> bool + Copy,
-) -> Result<(Option<Zeroizing<String>>, Option<Zeroizing<String>>)> {
+) -> Result<(Option<(Zeroizing<String>, keyring::Seed)>, bool, bool)> {
     let profile = &settings.profile;
     notify(status, "Checking GNOME Keyring for your VPN sign-in…");
     let seed = match keyring::forget(profile, keyring::Kind::VpnPassword)
@@ -1246,25 +1429,32 @@ fn credential_with_saved_code(
                 status,
                 "GNOME Keyring is unavailable. Use the manual VPN prompt.",
             );
-            return Ok((None, None));
+            return Ok((None, false, true));
         }
     };
     let Some(seed) = seed else {
-        return Ok((None, None));
+        return Ok((None, false, true));
     };
-    let (password, remember) = match keyring::session_password(profile, &settings.vpn_user) {
-        Ok(Some(password)) => (password, false),
-        _ => {
-            notify(status, "Enter the VPN password to use the saved code.");
-            prompt_password(cancelled)?
-        }
-    };
-    notify(status, "Preparing a fresh VPN authenticator code…");
-    // Reserve space before copying secrets so appending a code cannot reallocate the password.
-    let mut credential = Zeroizing::new(String::with_capacity(password.len() + 6));
-    credential.push_str(&password);
-    credential.push_str(&seed.fresh_code(cancelled)?);
-    Ok((Some(credential), remember.then_some(password)))
+    let (password, remember_failed, retry_without_prompt) =
+        match keyring::remembered_password(profile, &settings.vpn_user) {
+            Ok(Some((password, persistent))) => {
+                let failed = !persistent
+                    && keyring::remember_password(profile, &settings.vpn_user, &password).is_err();
+                (password, failed, true)
+            }
+            _ => {
+                notify(status, "Enter the VPN password to use the saved code.");
+                let (password, remember) = prompt_password(cancelled)?;
+                let failed = remember
+                    && keyring::remember_password(profile, &settings.vpn_user, &password).is_err();
+                (password, failed, remember && !failed)
+            }
+        };
+    Ok((
+        Some((password, seed)),
+        remember_failed,
+        retry_without_prompt,
+    ))
 }
 
 fn prompt_password(cancelled: impl Fn() -> bool) -> Result<(Zeroizing<String>, bool)> {

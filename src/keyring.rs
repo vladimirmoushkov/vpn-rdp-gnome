@@ -55,8 +55,9 @@ pub enum Action {
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
-    /// Forget the VPN password remembered for the current desktop session.
-    ForgetSessionPassword {
+    /// Forget the VPN password remembered for this profile and account.
+    #[command(alias = "forget-session-password")]
+    ForgetPassword {
         #[arg(long)]
         profile: PathBuf,
         #[arg(long)]
@@ -70,6 +71,8 @@ pub enum Kind {
     VpnPassword,
     #[value(skip)]
     SessionPassword,
+    #[value(skip)]
+    SavedPassword,
 }
 
 impl Kind {
@@ -78,6 +81,7 @@ impl Kind {
             Self::TotpSeed => "totp-seed",
             Self::VpnPassword => "vpn-password",
             Self::SessionPassword => "vpn-session-password",
+            Self::SavedPassword => "vpn-saved-password",
         }
     }
 }
@@ -118,8 +122,8 @@ pub fn run(action: Action) -> Result<()> {
             forget(&profile, kind)?;
             println!("Saved credential removed");
         }
-        Action::ForgetSessionPassword { profile, user } => {
-            forget_session_password(&profile, &user)?;
+        Action::ForgetPassword { profile, user } => {
+            forget_remembered_password(&profile, &user)?;
             println!("Remembered VPN password removed");
         }
     }
@@ -144,35 +148,47 @@ fn store(mut command: Command, value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn session_tool(action: &str, profile: &Path, user: &str) -> Result<Command> {
-    let mut command = tool(action, profile, Kind::SessionPassword)?;
+fn password_tool(action: &str, profile: &Path, user: &str, kind: Kind) -> Result<Command> {
+    let mut command = tool(action, profile, kind)?;
     let account = format!("{:x}", Sha256::digest(user.as_bytes()));
     command.args(["account", &account]);
     Ok(command)
 }
 
-pub fn session_password(profile: &Path, user: &str) -> Result<Option<Zeroizing<String>>> {
-    let Some(value) = read_value(session_tool("lookup", profile, user)?)? else {
-        return Ok(None);
-    };
-    let value = std::str::from_utf8(&value).context("Invalid remembered VPN password")?;
-    let value = value.strip_suffix('\n').unwrap_or(value);
-    validate_password(value)?;
-    Ok(Some(Zeroizing::new(value.to_owned())))
+pub fn remembered_password(
+    profile: &Path,
+    user: &str,
+) -> Result<Option<(Zeroizing<String>, bool)>> {
+    for (kind, persistent) in [(Kind::SavedPassword, true), (Kind::SessionPassword, false)] {
+        let Some(value) = read_value(password_tool("lookup", profile, user, kind)?)? else {
+            continue;
+        };
+        let value = std::str::from_utf8(&value).context("Invalid remembered VPN password")?;
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        validate_password(value)?;
+        return Ok(Some((Zeroizing::new(value.to_owned()), persistent)));
+    }
+    Ok(None)
 }
 
 pub fn remember_password(profile: &Path, user: &str, password: &str) -> Result<()> {
-    store(session_tool("store", profile, user)?, password.as_bytes())
+    validate_password(password)?;
+    store(
+        password_tool("store", profile, user, Kind::SavedPassword)?,
+        password.as_bytes(),
+    )
 }
 
-pub fn forget_session_password(profile: &Path, user: &str) -> Result<()> {
-    if read_value(session_tool("lookup", profile, user)?)?.is_some() {
-        let result = session_tool("clear", profile, user)?.output()?;
-        ensure!(
-            result.status.success()
-                || read_value(session_tool("lookup", profile, user)?)?.is_none(),
-            "GNOME Keyring could not remove the remembered VPN password"
-        );
+pub fn forget_remembered_password(profile: &Path, user: &str) -> Result<()> {
+    for kind in [Kind::SavedPassword, Kind::SessionPassword] {
+        if read_value(password_tool("lookup", profile, user, kind)?)?.is_some() {
+            let result = password_tool("clear", profile, user, kind)?.output()?;
+            ensure!(
+                result.status.success()
+                    || read_value(password_tool("lookup", profile, user, kind)?)?.is_none(),
+                "GNOME Keyring could not remove the remembered VPN password"
+            );
+        }
     }
     Ok(())
 }
@@ -216,6 +232,8 @@ fn tool(action: &str, profile: &Path, kind: Kind) -> Result<Command> {
             );
             command.arg(format!("--collection={session}"));
             command.arg("--label=VPN RDP GNOME session password");
+        } else if matches!(kind, Kind::SavedPassword | Kind::VpnPassword) {
+            command.arg("--label=VPN RDP GNOME VPN password");
         } else {
             command.arg("--label=VPN RDP GNOME TOTP seed");
         }
@@ -243,8 +261,8 @@ impl Seed {
             ensure!(!cancelled(), "VPN sign-in cancelled");
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let period = u64::from(self.period);
-            // Leave time for OpenVPN to try another address before sending the code.
-            if period - now % period >= (period / 2).min(15) {
+            // Avoid sending a code that is about to expire.
+            if period - now % period >= period.min(5) {
                 return Ok(Zeroizing::new(format!(
                     "{:06}",
                     code(&self.key, self.algorithm, now / period)?
