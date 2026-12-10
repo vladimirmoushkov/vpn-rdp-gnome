@@ -65,6 +65,10 @@ export class WindowEffects {
         this._signals = [
             [global.display, global.display.connect('notify::focus-window', () => this._update())],
             [global.window_manager, global.window_manager.connect('map', () => this._pickWindow())],
+            // Let the remote desktop receive GNOME's Alt+F4 close shortcut.
+            [global.window_manager, global.window_manager.connect('filter-keybinding', (_, binding) =>
+                this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
+                binding.get_name() === 'close' && binding.get_modifiers() === Clutter.ModifierType.MOD1_MASK)],
             [Main.overview, Main.overview.connect('showing', () => this._update())],
             [Main.overview, Main.overview.connect('hidden', () => this._update())],
             [settings, settings.connect('changed', (_, key) => { if (effectKeys.has(key)) this._update(); })],
@@ -77,15 +81,18 @@ export class WindowEffects {
         this._pickWindow();
     }
 
+    _isDesktopWindow(window) {
+        return this._pid > 0 && window?.get_pid() === this._pid &&
+            !window.get_transient_for() && window.get_window_type() === Meta.WindowType.NORMAL;
+    }
+
     _pickWindow() {
         let selected = null;
         let area = 0;
         if (this._pid) {
             for (const actor of global.get_window_actors()) {
                 const candidate = actor.get_meta_window();
-                if (!candidate || candidate.get_pid() !== this._pid || candidate.get_transient_for() ||
-                    candidate.get_window_type() !== Meta.WindowType.NORMAL)
-                    continue;
+                if (!this._isDesktopWindow(candidate)) continue;
                 const frame = candidate.get_frame_rect();
                 if (frame.width * frame.height > area) {
                     selected = candidate;
@@ -189,10 +196,10 @@ export class WindowEffects {
 
     _update() {
         const window = this._window;
-        const focused = Boolean(window && this._controls && !window.minimized &&
-            !Main.overview.visible && global.display.focus_window === window);
-        this._setRemoteKeyboardFocus(focused);
-        this._setBindings(focused);
+        const focused = global.display.focus_window;
+        const remoteFocused = this._isDesktopWindow(focused) && !focused.minimized && !Main.overview.visible;
+        this._setRemoteKeyboardFocus(remoteFocused);
+        this._setBindings(remoteFocused && focused === window);
         if (!window || !this._glow || !this._controls || !this._titlebarControls) return;
 
         const fullscreen = window.is_fullscreen();

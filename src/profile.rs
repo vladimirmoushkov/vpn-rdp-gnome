@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -45,6 +45,31 @@ struct ImportOptions<'a> {
     ipv6: Vec<Route>,
 }
 
+pub fn parse_split_route(value: &str) -> Result<IpNet> {
+    let value = value.trim();
+    let route = match value.split_once('/') {
+        Some((address, mask)) if mask.contains('.') => address
+            .parse()
+            .ok()
+            .zip(mask.parse().ok())
+            .and_then(|(address, mask)| Ipv4Net::with_netmask(address, mask).ok())
+            .map(IpNet::from),
+        _ => value.parse().ok(),
+    }
+    .context("Enter a VPN subnet as CIDR or with a dotted IPv4 netmask")?;
+    validate_split_routes(&[route])?;
+    Ok(route.trunc())
+}
+
+fn validate_split_routes(routes: &[IpNet]) -> Result<()> {
+    ensure!(!routes.is_empty(), "Specify at least one VPN route");
+    ensure!(
+        routes.iter().all(|net| net.prefix_len() >= 2),
+        "Default and half-default VPN routes are forbidden"
+    );
+    Ok(())
+}
+
 impl Profile {
     pub fn prepare(
         source: &Path,
@@ -52,11 +77,7 @@ impl Profile {
         username: Option<&str>,
         runtime: Option<&Path>,
     ) -> Result<Self> {
-        ensure!(!allowed.is_empty(), "Specify at least one VPN route");
-        ensure!(
-            allowed.iter().all(|net| net.prefix_len() >= 2),
-            "Default and half-default VPN routes are forbidden"
-        );
+        validate_split_routes(allowed)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("vpn-rdp-");
         let workspace = match runtime {
@@ -531,6 +552,29 @@ mod tests {
             let result =
                 Profile::prepare(Path::new("unused"), &[route.parse().unwrap()], None, None);
             assert!(result.err().unwrap().to_string().contains("half-default"));
+        }
+    }
+
+    #[test]
+    fn split_route_accepts_cidr_and_dotted_masks() {
+        for (input, expected) in [
+            (" 10.20.0.0/255.255.0.0 ", "10.20.0.0/16"),
+            ("10.20.30.40/16", "10.20.0.0/16"),
+            ("10.20.30.40/255.255.255.255", "10.20.30.40/32"),
+            ("2001:db8:20::42/48", "2001:db8:20::/48"),
+        ] {
+            assert_eq!(parse_split_route(input).unwrap().to_string(), expected);
+        }
+        for input in [
+            "10.20.0.0",
+            "10.20.0.0/255.0.255.0",
+            "10.20.0.0/0.0.0.0",
+            "128.0.0.0/128.0.0.0",
+            "::/0",
+            "8000::/1",
+            "10.20.0.0/16,10.30.0.0/16",
+        ] {
+            assert!(parse_split_route(input).is_err(), "accepted {input}");
         }
     }
 }

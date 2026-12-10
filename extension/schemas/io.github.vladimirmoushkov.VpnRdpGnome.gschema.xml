@@ -3,6 +3,7 @@
   <schema id="io.github.vladimirmoushkov.VpnRdpGnome" path="/io/github/vladimirmoushkov/vpn-rdp-gnome/">
     <key name="profile" type="s"><default>''</default></key>
     <key name="routes" type="s"><default>''</default></key>
+    <key name="vpn-subnet" type="s"><default>''</default></key>
     <key name="vpn-user" type="s"><default>''</default></key>
     <key name="host" type="s"><default>''</default></key>
     <key name="desktop-ip" type="s"><default>''</default></key>

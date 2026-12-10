@@ -2,7 +2,7 @@ use crate::keyring;
 use crate::network::{
     active_tunnel, interface_owns_default, nmcli, probe_destinations, read, verify_path,
 };
-use crate::profile::Profile;
+use crate::profile::{Profile, parse_split_route};
 use crate::vpn_sign_in;
 use crate::{
     CertificateMode, RdpAuth, rdp_command, runtime_dir, stop, valid_host, wait_for_sign_in,
@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::unix::process::ExitStatusExt;
@@ -30,6 +31,8 @@ struct Settings {
     host: String,
     #[serde(default)]
     desktop_ip: Option<IpAddr>,
+    #[serde(default)]
+    vpn_subnet: String,
     port: u16,
     vpn_user: String,
     rdp_user: String,
@@ -54,13 +57,17 @@ fn enabled_by_default() -> bool {
 }
 
 impl Settings {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<Option<IpNet>> {
         ensure!(
             self.profile.is_absolute() && self.profile.is_file(),
             "Choose an OpenVPN profile in Preferences"
         );
         validate_target(&self.host, self.desktop_ip, self.port)?;
-        Ok(())
+        let subnet = self.vpn_subnet.trim();
+        if subnet.is_empty() {
+            return Ok(None);
+        }
+        parse_split_route(subnet).map(Some)
     }
 }
 
@@ -105,6 +112,17 @@ fn desktop_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<(String, 
     Ok((identity, addresses))
 }
 
+fn vpn_routes(destinations: &[SocketAddr], subnet: Option<IpNet>) -> Vec<IpNet> {
+    let mut routes: BTreeSet<_> = subnet.into_iter().collect();
+    for address in destinations {
+        let ip = address.ip();
+        if subnet.is_none_or(|net| !net.contains(&ip)) {
+            routes.insert(IpNet::from(ip));
+        }
+    }
+    routes.into_iter().collect()
+}
+
 #[cfg(test)]
 mod target_tests {
     use super::*;
@@ -115,7 +133,10 @@ mod target_tests {
         let (identity, endpoints) = desktop_target("unresolved.invalid", Some(ip), 3389).unwrap();
         assert_eq!(identity, "unresolved.invalid");
         assert_eq!(endpoints, ["10.20.30.40:3389".parse().unwrap()]);
-        assert_eq!(IpNet::from(endpoints[0].ip()).to_string(), "10.20.30.40/32");
+        assert_eq!(
+            vpn_routes(&endpoints, None),
+            ["10.20.30.40/32".parse().unwrap()]
+        );
     }
 
     #[test]
@@ -124,8 +145,26 @@ mod target_tests {
         assert!(validate_target("", Some(ip), 3389).is_ok());
         let (identity, endpoints) = desktop_target("", Some(ip), 3389).unwrap();
         assert_eq!(identity, "fd00::123");
-        assert_eq!(IpNet::from(endpoints[0].ip()).to_string(), "fd00::123/128");
+        assert_eq!(
+            vpn_routes(&endpoints, None),
+            ["fd00::123/128".parse().unwrap()]
+        );
         assert!(desktop_target("", Some("127.0.0.1".parse().unwrap()), 3389).is_err());
+    }
+
+    #[test]
+    fn custom_subnet_replaces_only_the_desktop_routes_it_covers() {
+        let endpoints = ["10.20.30.40:3389", "10.30.40.50:3389", "[fd00::123]:3389"]
+            .map(|address| address.parse().unwrap());
+        let subnet = parse_split_route("10.20.0.0/255.255.0.0").unwrap();
+        assert_eq!(
+            vpn_routes(&endpoints, Some(subnet)),
+            [
+                subnet,
+                "10.30.40.50/32".parse().unwrap(),
+                "fd00::123/128".parse().unwrap()
+            ]
+        );
     }
 
     #[test]
@@ -305,7 +344,7 @@ impl Manager {
         let settings: Settings = serde_json::from_str(config).map_err(|_| {
             zbus::fdo::Error::InvalidArgs("Invalid VPN or Remote Desktop settings".into())
         })?;
-        settings.validate().map_err(dbus_error)?;
+        let subnet = settings.validate().map_err(dbus_error)?;
         let mut state = self.status.lock().unwrap();
         if state.session.is_some() {
             if mode == StartMode::Login {
@@ -338,7 +377,7 @@ impl Manager {
         .into();
         let status = self.status.clone();
         std::thread::spawn(move || {
-            let result = run_session(&settings, &status, receiver, &intent, mode);
+            let result = run_session(&settings, subnet, &status, receiver, &intent, mode);
             let mut state = status.lock().unwrap();
             state.session = None;
             state.vpn = "off";
@@ -730,6 +769,7 @@ impl Drop for RemoteDesktop {
 
 fn run_session(
     settings: &Settings,
+    subnet: Option<IpNet>,
     status: &Mutex<State>,
     receiver: mpsc::Receiver<DesktopAction>,
     intent: &VpnIntent,
@@ -740,12 +780,7 @@ fn run_session(
         (mode == StartMode::Desktop).then(|| Instant::now() + Duration::from_secs(120));
     let (identity, destinations) =
         desktop_target(&settings.host, settings.desktop_ip, settings.port)?;
-    let vpn_routes: Vec<_> = destinations
-        .iter()
-        .map(|address| IpNet::from(address.ip()))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let routes = vpn_routes(&destinations, subnet);
     let mut recovering = false;
     let mut resuming = false;
     let mut retry_at = Instant::now();
@@ -759,7 +794,7 @@ fn run_session(
         if (login || recovering) && !wait_for_uplink(retry_at, cancelled) {
             return Ok(());
         }
-        let vpn = match connect_vpn(settings, &vpn_routes, status, background, cancelled) {
+        let vpn = match connect_vpn(settings, &routes, status, background, cancelled) {
             Ok(Some(tunnel)) => tunnel,
             Ok(None) => {
                 retry_at = Instant::now() + Duration::from_secs(5);

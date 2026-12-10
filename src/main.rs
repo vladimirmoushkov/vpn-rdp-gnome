@@ -37,6 +37,8 @@ enum Action {
     },
     /// Validate an original .ovpn with the NetworkManager importer, without connecting.
     ImportCheck(ImportArgs),
+    /// Validate and normalize a split-tunnel route, without connecting.
+    RouteCheck { subnet: String },
     /// Sign in once using a temporary split-tunnel profile and check the RDP TCP port.
     VpnCheck {
         #[command(flatten)]
@@ -64,8 +66,8 @@ enum Action {
 struct ImportArgs {
     #[arg(long, value_name = "FILE")]
     profile: PathBuf,
-    /// Explicit destination prefix to route through the VPN. Repeat as needed.
-    #[arg(long, required = true, value_name = "CIDR")]
+    /// Explicit VPN destination prefix in CIDR or dotted IPv4 netmask form. Repeat as needed.
+    #[arg(long, required = true, value_name = "SUBNET", value_parser = profile::parse_split_route)]
     allow_route: Vec<IpNet>,
     /// OpenVPN username, when required by the profile.
     #[arg(long)]
@@ -289,6 +291,8 @@ fn rdp_command(
         "/proxy:ignore".into(),
         "-auto-reconnect".into(),
         "-clipboard".into(),
+        // Send physical keys so the Windows input language determines what is typed.
+        "/kbd:unicode:off".into(),
     ]);
     Ok(command)
 }
@@ -437,6 +441,10 @@ fn main() -> Result<()> {
         Action::ImportCheck(import) => {
             import.prepare(None)?.import(false)?;
             println!("Original profile accepted. VPN routes limited to the supplied prefixes.");
+            Ok(())
+        }
+        Action::RouteCheck { subnet } => {
+            println!("{}", profile::parse_split_route(&subnet)?);
             Ok(())
         }
         Action::VpnCheck {

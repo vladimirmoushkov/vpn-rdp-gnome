@@ -32,9 +32,9 @@ function button(label, callback) {
     return widget;
 }
 
-function callKeyring(binary, params, value) {
+function runHelper(argv, value = null) {
     const flags = Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
-    const process = Gio.Subprocess.new([binary, 'keyring', ...params], flags);
+    const process = Gio.Subprocess.new(argv, flags);
     return new Promise((resolve, reject) => process.communicate_utf8_async(value, null, (child, result) => {
         try {
             const [, out, err] = child.communicate_utf8_finish(result);
@@ -68,7 +68,7 @@ function desktopAddressGroup(page, settings) {
     const ipRow = new Adw.EntryRow({title: 'Desktop IP address', text: address.ip});
     group.add(hostRow);
     group.add(ipRow);
-    const saveRow = new Adw.ActionRow({title: 'Apply desktop address', subtitle: 'The VPN route is calculated from this address.'});
+    const saveRow = new Adw.ActionRow({title: 'Apply desktop address'});
     const save = button('Save', apply);
     save.add_css_class('suggested-action');
     saveRow.add_suffix(save);
@@ -130,6 +130,30 @@ function desktopAddressGroup(page, settings) {
             changed();
         }
     }
+}
+
+function vpnRoutingGroup(page, settings, window, binary) {
+    const group = new Adw.PreferencesGroup({title: 'VPN routing',
+        description: 'Leave the subnet blank to route only to the desktop IP. Use CIDR or a dotted IPv4 netmask to reach a subnet.'});
+    const row = new Adw.EntryRow({title: 'VPN subnet', text: settings.get_string('vpn-subnet'), show_apply_button: true});
+    group.add(row);
+    page.add(group);
+    row.connect('changed', () => row.remove_css_class('error'));
+    row.connect('apply', async () => {
+        const input = row.text.trim();
+        row.sensitive = false;
+        try {
+            const subnet = input ? await runHelper([binary, 'route-check', '--', input]) : '';
+            settings.set_string('vpn-subnet', subnet);
+            row.text = subnet;
+            window.add_toast(new Adw.Toast({title: 'VPN routing saved. Reconnect the VPN to apply it.'}));
+        } catch (error) {
+            row.add_css_class('error');
+            window.add_toast(new Adw.Toast({title: error.message}));
+        } finally {
+            row.sensitive = true;
+        }
+    });
 }
 
 function connectionGroup(page, settings, window) {
@@ -245,7 +269,7 @@ function credential(group, settings, binary, {title, kind, algorithm, period}) {
             const params = [action, '--profile', profile, '--kind', kind];
             if (algorithm && action === 'store')
                 params.push('--algorithm', ['sha1', 'sha256', 'sha512'][algorithm.selected], '--period', `${period.value}`);
-            const operation = callKeyring(binary, params, action === 'store' ? row.get_text() : null);
+            const operation = runHelper([binary, 'keyring', ...params], action === 'store' ? row.get_text() : null);
             row.set_text('');
             status.subtitle = await operation;
             if (action === 'store' && kind === 'totp-seed') settings.set_boolean('use-keyring', true);
@@ -268,6 +292,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     window.add(general);
     connectionGroup(general, settings, window);
     desktopAddressGroup(general, settings);
+    vpnRoutingGroup(general, settings, window, binary);
 
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
@@ -312,9 +337,9 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
         }
         widget.sensitive = false;
         try {
-            await callKeyring(binary, ['forget', '--profile', path, '--kind', 'vpn-password'], null);
-            const title = await callKeyring(binary, ['forget-password', '--profile', path,
-                `--user=${settings.get_string('vpn-user').trim()}`], null);
+            await runHelper([binary, 'keyring', 'forget', '--profile', path, '--kind', 'vpn-password']);
+            const title = await runHelper([binary, 'keyring', 'forget-password', '--profile', path,
+                `--user=${settings.get_string('vpn-user').trim()}`]);
             window.add_toast(new Adw.Toast({title}));
         } catch (error) {
             window.add_toast(new Adw.Toast({title: error.message}));

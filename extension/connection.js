@@ -24,6 +24,7 @@ export function configFrom(settings) {
         profile: settings.get_string('profile'),
         host,
         desktopIp: ip || null,
+        vpnSubnet: settings.get_string('vpn-subnet'),
         port: settings.get_uint('port'),
         vpnUser: settings.get_string('vpn-user').trim(),
         rdpUser: settings.get_string('rdp-user').trim(),
