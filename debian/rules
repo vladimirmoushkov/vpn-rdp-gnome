@@ -14,6 +14,7 @@ override_dh_auto_test:
 	python3 -B packaging/test_hosts.py
 	sh packaging/prepare-entra.sh "$(FREERDP_ARCHIVE)" debian/build/freerdp
 	python3 -B packaging/test_entra.py debian/build/freerdp/client/common/xdg-aad-helper/xdg-aad-helper.py
+	python3 -B packaging/test_certificate_renewal.py
 	glib-compile-schemas --strict --dry-run extension/schemas
 	desktop-file-validate packaging/*.desktop
 

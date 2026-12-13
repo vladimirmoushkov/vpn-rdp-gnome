@@ -1273,12 +1273,16 @@ fn open_desktop(
     let stopped = Arc::new(AtomicBool::new(false));
     if let Some(input) = child.stdin.take() {
         let worker_stopped = stopped.clone();
-        let certificate_target = format!("{identity}:{}", target.port());
+        let endpoint = crate::rdp_ui::CertificateEndpoint {
+            host: identity.to_owned(),
+            address: target,
+            tunnel: tunnel.to_owned(),
+        };
         std::thread::spawn(move || {
             crate::rdp_ui::review_certificate(
                 output,
                 input,
-                &certificate_target,
+                &endpoint,
                 &worker_stopped,
                 |accepted| {
                     let _ = progress.send(DesktopEvent::CertificateAnswer(accepted));

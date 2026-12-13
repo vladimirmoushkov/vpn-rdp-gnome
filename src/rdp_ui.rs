@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -28,15 +30,19 @@ pub fn run_entra_service(action: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn desktop_config_dir() -> Result<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .context("Could not find the desktop configuration directory")
+}
+
 pub fn sdl_config(command: &mut Command) -> Result<Option<TempDir>> {
     if !command.get_program().to_string_lossy().starts_with("sdl-") {
         return Ok(None);
     }
-    let desktop = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("Could not find the desktop configuration directory")?;
+    let desktop = desktop_config_dir()?;
     let original = desktop.join("freerdp");
     let runtime = TempDir::new_in(crate::runtime_dir()?)?;
     let config = runtime.path().join("freerdp");
@@ -72,6 +78,49 @@ pub fn sdl_config(command: &mut Command) -> Result<Option<TempDir>> {
         .env("VPN_RDP_DESKTOP_CONFIG_HOME", desktop)
         .args(["-grab-mouse", "-grab-keyboard", "-sdl-connection-dialog"]);
     Ok(Some(runtime))
+}
+
+pub struct CertificateEndpoint {
+    pub host: String,
+    pub address: SocketAddr,
+    pub tunnel: String,
+}
+
+impl CertificateEndpoint {
+    fn refresh(&self, fingerprint: &str, stopped: &AtomicBool) -> bool {
+        let Ok(config) = desktop_config_dir() else {
+            return false;
+        };
+        let port = self.address.port().to_string();
+        let saved = config
+            .join("freerdp/server")
+            .join(format!("{}_{port}.pem", self.host.to_ascii_lowercase()));
+        if !saved.is_file() || stopped.load(Ordering::Relaxed) {
+            return false;
+        }
+        // The helper caps its socket at 2s and each openssl call at 2s. Allow the
+        // full worst case so a slow tunnel does not turn a valid renewal into a dialog.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let check = Command::new("/usr/lib/vpn-rdp-gnome/renew-certificate")
+            .arg(saved)
+            .args([
+                &self.host,
+                &self.address.ip().to_string(),
+                &port,
+                &self.tunnel,
+                fingerprint,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        check.is_ok_and(|child| {
+            crate::wait_for_sign_in(child, || {
+                stopped.load(Ordering::Relaxed) || Instant::now() >= deadline
+            })
+            .is_ok_and(|status| status.success())
+        })
+    }
 }
 
 #[derive(Default)]
@@ -129,16 +178,29 @@ impl CertificateReview {
 pub fn review_certificate(
     output: impl Read,
     input: ChildStdin,
-    target: &str,
+    endpoint: &CertificateEndpoint,
     stopped: &AtomicBool,
     mut on_answer: impl FnMut(Option<bool>),
 ) {
+    let target = format!("{}:{}", endpoint.host, endpoint.address.port());
     let mut review = CertificateReview::default();
     let mut pipe = Some(input);
     monitor(output, |line| {
         if line == TRUST_QUESTION {
             if let Some(mut input) = pipe.take() {
-                let accepted = review.confirm(target, stopped);
+                if review.changed
+                    && review
+                        .fingerprint
+                        .as_ref()
+                        .is_some_and(|fingerprint| endpoint.refresh(fingerprint, stopped))
+                {
+                    // Retry with strict verification against the updated store. The probe
+                    // must not save a certificate on the strength of parsed console output.
+                    drop(input);
+                    on_answer(Some(true));
+                    return;
+                }
+                let accepted = review.confirm(&target, stopped);
                 let answer = if accepted == Some(true) {
                     b"y\n"
                 } else {
@@ -151,7 +213,7 @@ pub fn review_certificate(
             // Trust can change between the original connection and the probe.
             drop(pipe.take());
         } else {
-            review.line(line, target);
+            review.line(line, &target);
         }
     });
 }

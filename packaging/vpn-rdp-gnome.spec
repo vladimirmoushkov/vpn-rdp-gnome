@@ -2,18 +2,18 @@
 
 Name:           vpn-rdp-gnome
 Version:        0.5.9
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
 URL:            https://github.com/vladimirmoushkov/vpn-rdp-gnome
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 Source1:        https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.33.1#/freerdp-3.33.1.tar.gz
 
-BuildRequires:  cargo, gcc, glib2-devel, desktop-file-utils, iproute, patch, python3
+BuildRequires:  cargo, gcc, glib2-devel, desktop-file-utils, iproute, patch, python3, openssl
 BuildRequires:  tar, gzip
 Requires:       gnome-shell >= 51, gnome-shell < 52, gjs, libadwaita, gtk4
 Requires:       NetworkManager, NetworkManager-openvpn-gnome, freerdp >= 2:3.33.1
-Requires:       libsecret, gnome-keyring, iproute, python3, polkit, systemd
+Requires:       libsecret, gnome-keyring, iproute, python3, openssl, polkit, systemd
 Requires:       xdg-utils, desktop-file-utils, /usr/bin/stdbuf
 Recommends:     webkitgtk6.0
 
@@ -35,6 +35,7 @@ sh packaging/stage.sh "%{buildroot}" target/release/vpn-rdp-gnome build/freerdp 
 sh packaging/cargo.sh test --release --locked
 python3 -B packaging/test_hosts.py
 python3 -B packaging/test_entra.py build/freerdp/client/common/xdg-aad-helper/xdg-aad-helper.py
+python3 -B packaging/test_certificate_renewal.py
 glib-compile-schemas --strict --dry-run extension/schemas
 desktop-file-validate packaging/*.desktop
 

@@ -1,0 +1,109 @@
+#!/usr/bin/python3
+"""Check whether an Entra RDP certificate renewed with an already approved key."""
+
+import hashlib
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+
+# TPKT, X.224 Connection Request, RDP_NEG_REQ with PROTOCOL_RDSAAD (0x10).
+RDSAAD_REQUEST = bytes.fromhex("03 00 00 13 0e e0 00 00 00 00 00 01 00 08 00 10 00 00 00")
+
+
+def receive_exact(connection, length):
+    received = bytearray()
+    while len(received) < length:
+        data = connection.recv(length - len(received))
+        if not data:
+            raise OSError("Incomplete RDP negotiation")
+        received.extend(data)
+    return bytes(received)
+
+
+def read_certificate(host, address, port, tunnel):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, tunnel.encode() + b"\0")
+        connection.connect((address, port))
+        connection.sendall(RDSAAD_REQUEST)
+        if receive_exact(connection, 4) != b"\x03\x00\x00\x13":
+            raise OSError("Unexpected RDP negotiation size")
+        reply = receive_exact(connection, 15)
+        if (reply[:2] != b"\x0e\xd0" or reply[7] != 2 or
+                reply[9:] != b"\x08\x00\x10\x00\x00\x00"):
+            raise OSError("Server did not select Entra RDP")
+
+        # This connection only inspects the leaf and proves possession through TLS.
+        # Application trust is checked below, before updating the FreeRDP store.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with context.wrap_socket(connection, server_hostname=host) as tls:
+            return tls.getpeercert(binary_form=True)
+
+
+def openssl(*args, data=None):
+    return subprocess.run(
+        ["/usr/bin/openssl", *args], input=data, capture_output=True, check=True, timeout=2
+    ).stdout
+
+
+def key_and_names(pem):
+    return openssl("x509", "-noout", "-pubkey", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
+
+
+def remember_renewal(saved, original, host, certificate, fingerprint):
+    # Accept the fingerprint with or without the colon separators FreeRDP prints.
+    observed = fingerprint.replace(":", "").lower()
+    if not certificate or hashlib.sha256(certificate).hexdigest() != observed:
+        return False
+    renewal = ssl.DER_cert_to_PEM_cert(certificate).encode("ascii")
+    if key_and_names(original) != key_and_names(renewal):
+        return False
+
+    with tempfile.TemporaryDirectory(prefix=".rdp-certificate-", dir=saved.parent) as temp:
+        staged = Path(temp) / "server.pem"
+        staged.touch(mode=0o600)
+        staged.write_bytes(renewal)
+        # The saved key is the anchor. Check the replacement's validity, name, and usage.
+        openssl("verify", "-trusted", staged, "-partial_chain", "-verify_hostname", host,
+                "-purpose", "sslserver", staged)
+        # "openssl verify -purpose" accepts a certificate without any EKU extension.
+        # Require an explicit server-auth usage instead of relying on that fallback.
+        try:
+            usage = openssl("x509", "-noout", "-ext", "extendedKeyUsage", "-in", staged)
+        except subprocess.CalledProcessError:
+            return False
+        if b"TLS Web Server Authentication" not in usage:
+            return False
+        # FreeRDP stores approvals with a plain fopen. Re-check the saved bytes right
+        # before the swap. A concurrent approval landing inside this window is a
+        # residual race, bounded because every accepted certificate reuses the key
+        # of the approval already on disk.
+        if saved.read_bytes() != original:
+            return False
+        staged.replace(saved)
+        if saved.read_bytes() != renewal:
+            # A newer approval won after the swap. Keep it and report no renewal.
+            return False
+    return True
+
+
+def main(args):
+    path, host, address, port, tunnel, fingerprint = args
+    saved = Path(path)
+    try:
+        original = saved.read_bytes()
+        certificate = read_certificate(host, address, int(port), tunnel)
+        return 0 if remember_renewal(saved, original, host, certificate, fingerprint) else 1
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

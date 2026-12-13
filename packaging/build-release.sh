@@ -33,17 +33,17 @@ distro=$1 version=$2 output_uid=$3 output_gid=$4
 
 case "$distro" in
     arch)
-        pacman -Syu --noconfirm --needed rust glib2 desktop-file-utils python
+        pacman -Syu --noconfirm --needed rust glib2 desktop-file-utils openssl python
         ;;
     fedora)
-        dnf -y install cargo gcc glib2-devel desktop-file-utils iproute patch python3 \
+        dnf -y install cargo gcc glib2-devel desktop-file-utils iproute openssl patch python3 \
             tar gzip rpm-build redhat-rpm-config shadow-utils util-linux
         ;;
     ubuntu)
         apt-get update
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential ca-certificates cargo curl debhelper desktop-file-utils \
-            iproute2 libglib2.0-bin patch python3
+            iproute2 libglib2.0-bin openssl patch python3
         ;;
 esac
 

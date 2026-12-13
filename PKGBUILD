@@ -1,12 +1,12 @@
 # Local Arch Linux / CachyOS package for the VPN Remote Desktop extension.
 pkgname=vpn-rdp-gnome
 pkgver=0.5.9
-pkgrel=1
+pkgrel=3
 pkgdesc='GNOME OpenVPN split-tunnel and FreeRDP launcher with GNOME Keyring integration'
 arch=('x86_64' 'aarch64')
 license=('LicenseRef-Unspecified' 'Apache-2.0')
 depends=('gnome-shell' 'gjs' 'libadwaita' 'glib2' 'libsecret' 'gnome-keyring'
-         'networkmanager' 'networkmanager-openvpn' 'iproute2' 'freerdp>=2:3.33.1' 'python' 'polkit' 'xdg-utils' 'desktop-file-utils' 'coreutils')
+         'networkmanager' 'networkmanager-openvpn' 'iproute2' 'freerdp>=2:3.33.1' 'python' 'openssl' 'polkit' 'xdg-utils' 'desktop-file-utils' 'coreutils')
 makedepends=('cargo')
 optdepends=('webkitgtk-6.0: reuse Microsoft Entra sign-in in the app')
 options=('!debug' '!lto')
@@ -27,6 +27,7 @@ check() {
     sh "$startdir/packaging/cargo.sh" test --release --locked --manifest-path "$startdir/Cargo.toml" --target-dir "$srcdir/rust-target"
     python -B "$startdir/packaging/test_hosts.py"
     python -B "$startdir/packaging/test_entra.py" "$srcdir/FreeRDP-${_freerdp_version}/client/common/xdg-aad-helper/xdg-aad-helper.py"
+    python -B "$startdir/packaging/test_certificate_renewal.py"
     glib-compile-schemas --strict --dry-run "$startdir/extension/schemas"
     desktop-file-validate "$startdir/packaging/io.github.vladimirmoushkov.VpnRdpGnome.Settings.desktop"
     desktop-file-validate "$startdir/packaging/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop"
