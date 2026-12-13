@@ -1,8 +1,8 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.9
-Release:        2%{?dist}
+Version:        0.5.10
+Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
 URL:            https://github.com/vladimirmoushkov/vpn-rdp-gnome
@@ -53,6 +53,10 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sun Dec 13 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.10-1
+- Reuse an approved Entra certificate when its key persists across renewals.
+- Require explicit server-auth usage and re-check the store around the swap.
+
 * Thu Dec 10 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.9-1
 - Add an optional VPN subnet and keep desktop-only routing by default.
 - Forward Alt+F4 and the Windows layout shortcut to the focused RDP desktop.
