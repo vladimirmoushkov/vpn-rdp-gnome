@@ -213,8 +213,9 @@ function connectionGroup(page, settings, window) {
             vpn = newVpn;
             rdp = newRdp;
             status.subtitle = message || 'VPN disconnected';
-        } catch {
+        } catch (error) {
             if (cancel.is_cancelled()) return;
+            console.error('VPN Remote Desktop status refresh failed:', error.message);
             vpn = rdp = '';
             status.subtitle = 'VPN service unavailable';
         } finally {
@@ -274,7 +275,8 @@ function credential(group, settings, binary, {title, kind, algorithm, period}) {
             status.subtitle = await operation;
             if (action === 'store' && kind === 'totp-seed') settings.set_boolean('use-keyring', true);
         } catch (error) {
-            status.subtitle = error.message;
+            console.error('VPN keyring helper failed:', error.message);
+            status.subtitle = error.message || 'Could not update GNOME Keyring.';
         } finally {
             working = false;
             save.sensitive = row.get_text().length > 0;
@@ -287,6 +289,95 @@ function credential(group, settings, binary, {title, kind, algorithm, period}) {
     });
 }
 
+function passwordCredential(group, settings, window, binary) {
+    const row = new Adw.PasswordEntryRow({title: 'VPN password'});
+    const status = new Adw.ActionRow({title: 'Password in Keyring', subtitle: 'Checking GNOME Keyring…'});
+    const save = button('Save', () => act('store'));
+    const forget = button('Remove', () => act('forget'));
+    save.sensitive = false;
+    status.add_suffix(save);
+    status.add_suffix(forget);
+    group.add(row);
+    group.add(status);
+
+    let working = false;
+    const savedText = 'Saved in GNOME Keyring for this account. Enter a new password above and select Save to replace it.';
+    const emptyText = 'No password saved for this account. Enter it above and select Save, or type it at sign-in.';
+
+    row.connect('changed', () => {
+        save.sensitive = !working && row.get_text().length > 0;
+    });
+
+    async function refresh() {
+        const profile = settings.get_string('profile');
+        const user = settings.get_string('vpn-user').trim();
+        if (!profile.startsWith('/') || !user) {
+            status.subtitle = 'Choose a profile and enter the VPN username to save a password.';
+            forget.sensitive = false;
+            save.sensitive = false;
+            return;
+        }
+        try {
+            const state = await runHelper([binary, 'keyring', 'status', '--profile', profile,
+                `--user=${user}`, '--kind', 'saved-password']);
+            if (profile !== settings.get_string('profile') || user !== settings.get_string('vpn-user').trim())
+                return;
+            status.subtitle = state === 'saved' ? savedText : emptyText;
+            forget.sensitive = !working && state === 'saved';
+        } catch (error) {
+            console.error('Could not check remembered VPN password:', error.message);
+            status.subtitle = error.message || 'GNOME Keyring is unavailable.';
+            forget.sensitive = false;
+        } finally {
+            if (!working) save.sensitive = row.get_text().length > 0 && Boolean(user);
+        }
+    }
+
+    async function act(action) {
+        const profile = settings.get_string('profile');
+        const user = settings.get_string('vpn-user').trim();
+        if (!profile.startsWith('/')) {
+            status.subtitle = 'Choose your OpenVPN profile first.';
+            return;
+        }
+        if (!user) {
+            status.subtitle = 'Enter the VPN username first so the password matches the account.';
+            return;
+        }
+        const password = row.get_text();
+        row.set_text('');
+        working = true;
+        save.sensitive = forget.sensitive = false;
+        status.subtitle = 'Contacting GNOME Keyring…';
+        try {
+            const argv = action === 'store'
+                ? [binary, 'keyring', 'store', '--profile', profile, `--user=${user}`, '--kind', 'saved-password']
+                : [binary, 'keyring', 'forget-password', '--profile', profile, `--user=${user}`];
+            const message = await runHelper(argv, action === 'store' ? password : null);
+            if (action === 'store') {
+                settings.set_boolean('use-keyring', true);
+                window.add_toast(new Adw.Toast({title: message || 'VPN password saved in GNOME Keyring'}));
+            } else {
+                window.add_toast(new Adw.Toast({title: message || 'Remembered VPN password removed'}));
+            }
+        } catch (error) {
+            console.error(`Could not ${action} VPN password:`, error.message);
+            status.subtitle = error.message || `Could not ${action} the VPN password.`;
+        } finally {
+            working = false;
+            await refresh();
+        }
+    }
+
+    const onIdentityChanged = () => {
+        row.set_text('');
+        if (!working) refresh();
+    };
+    settings.connect('changed::profile', onIdentityChanged);
+    settings.connect('changed::vpn-user', onIdentityChanged);
+    refresh();
+}
+
 export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gnome') {
     const general = new Adw.PreferencesPage({title: 'General', icon_name: 'preferences-system-symbolic'});
     window.add(general);
@@ -297,7 +388,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
     const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in',
-        description: 'You can use a separate authenticator or save a TOTP seed. The password prompt can remember the password in GNOME Keyring.'});
+        description: 'Save your VPN password and optionally a TOTP seed in GNOME Keyring. With Use saved credentials on, Connect uses them and adds a fresh six-digit code when a seed is saved; otherwise prompts for the password. You can also save the password when prompted at sign-in.'});
     vpn.add(connection);
     vpn.add(keyring);
     window.add(vpn);
@@ -324,30 +415,10 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const period = new Adw.SpinRow({title: 'Authenticator period (seconds)',
         adjustment: new Gtk.Adjustment({lower: 10, upper: 300, step_increment: 1, page_increment: 10, value: 30})});
     keyring.add(period);
+    passwordCredential(keyring, settings, window, binary);
     credential(keyring, settings, binary, {title: 'TOTP seed', kind: 'totp-seed', algorithm, period});
-    toggle(keyring, settings, 'use-keyring', 'Use saved TOTP seed');
-
-    const oldPassword = new Adw.ActionRow({title: 'Remembered VPN password',
-        subtitle: 'Stored in GNOME Keyring. Remove it to enter a different password.'});
-    oldPassword.add_suffix(button('Remove', async widget => {
-        const path = settings.get_string('profile');
-        if (!path.startsWith('/')) {
-            window.add_toast(new Adw.Toast({title: 'Choose your OpenVPN profile first.'}));
-            return;
-        }
-        widget.sensitive = false;
-        try {
-            await runHelper([binary, 'keyring', 'forget', '--profile', path, '--kind', 'vpn-password']);
-            const title = await runHelper([binary, 'keyring', 'forget-password', '--profile', path,
-                `--user=${settings.get_string('vpn-user').trim()}`]);
-            window.add_toast(new Adw.Toast({title}));
-        } catch (error) {
-            window.add_toast(new Adw.Toast({title: error.message}));
-        } finally {
-            widget.sensitive = true;
-        }
-    }));
-    keyring.add(oldPassword);
+    toggle(keyring, settings, 'use-keyring', 'Use saved credentials and password prompt',
+        'Uses the saved VPN password and TOTP seed from GNOME Keyring. Without a saved password or seed, or when a saved password was rejected, prompts for the password at sign-in.');
 
     const desktop = new Adw.PreferencesPage({title: 'Remote Desktop', icon_name: 'video-display-symbolic'});
     window.add(desktop);
