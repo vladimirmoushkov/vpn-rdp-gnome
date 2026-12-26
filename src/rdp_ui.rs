@@ -25,7 +25,7 @@ pub fn run_entra_service(action: &str) -> bool {
         .args(["--user", "--no-block", action, "vpn-rdp-entra.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .status()
         .is_ok_and(|status| status.success())
 }
@@ -112,7 +112,7 @@ impl CertificateEndpoint {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn();
         check.is_ok_and(|child| {
             crate::wait_for_sign_in(child, || {
@@ -161,7 +161,7 @@ impl CertificateReview {
             .arg(if self.changed { "changed" } else { "new" })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .ok()?;
         match crate::wait_for_sign_in(result, || stopped.load(Ordering::Relaxed))
