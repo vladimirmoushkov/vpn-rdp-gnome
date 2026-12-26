@@ -316,6 +316,9 @@ fn stage_profile(input: impl BufRead, directory: &Path) -> Result<Vec<String>> {
     let mut inline: Option<(String, File)> = None;
     let mut remote_hosts = Vec::new();
     let mut check_dns = true;
+    let mut cipher: Option<String> = None;
+    let mut has_data_ciphers = false;
+    let mut has_data_ciphers_fallback = false;
     for (index, raw) in input.lines().enumerate() {
         let raw = raw?;
         let line = raw.trim();
@@ -354,6 +357,25 @@ fn stage_profile(input: impl BufRead, directory: &Path) -> Result<Vec<String>> {
             continue;
         };
         let option = option.trim_start_matches('-');
+        match option {
+            "cipher" => {
+                if let Some(algorithm) = args.first() {
+                    ensure!(
+                        !algorithm.is_empty()
+                            && algorithm.chars().all(|character| {
+                                character.is_ascii_alphanumeric()
+                                    || matches!(character, '-' | '_' | '.')
+                            }),
+                        "Unsupported OpenVPN cipher at profile line {}",
+                        index + 1
+                    );
+                    cipher = Some(algorithm.clone());
+                }
+            }
+            "data-ciphers" => has_data_ciphers = true,
+            "data-ciphers-fallback" => has_data_ciphers_fallback = true,
+            _ => {}
+        }
         match option {
             "remote" => {
                 if let Some(host) = args.first() {
@@ -400,6 +422,24 @@ fn stage_profile(input: impl BufRead, directory: &Path) -> Result<Vec<String>> {
         }
     }
     ensure!(inline.is_none(), "Unclosed inline OpenVPN block");
+    if let Some(cipher) = &cipher {
+        // Modern OpenVPN ignores `cipher` for negotiation and warns when it is
+        // missing from `data-ciphers`. Keep legacy profiles usable without
+        // overriding explicit negotiation settings.
+        if !has_data_ciphers {
+            let mut ciphers = vec!["AES-256-GCM", "AES-128-GCM"];
+            if !ciphers
+                .iter()
+                .any(|default| default.eq_ignore_ascii_case(cipher))
+            {
+                ciphers.push(cipher.as_str());
+            }
+            writeln!(profile, "data-ciphers {}", ciphers.join(":"))?;
+        }
+        if !has_data_ciphers_fallback {
+            writeln!(profile, "data-ciphers-fallback {cipher}")?;
+        }
+    }
     Ok(if check_dns { remote_hosts } else { Vec::new() })
 }
 
@@ -424,6 +464,54 @@ mod tests {
             fs::metadata(key).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn adds_modern_cipher_negotiation_for_legacy_cipher() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = b"client\ncipher AES-256-CBC\nremote vpn.example.invalid\n";
+        stage_profile(&original[..], directory.path()).unwrap();
+        let profile = fs::read_to_string(directory.path().join("profile.ovpn")).unwrap();
+        assert!(profile.contains("cipher AES-256-CBC\n"));
+        assert!(profile.contains("data-ciphers AES-256-GCM:AES-128-GCM:AES-256-CBC\n"));
+        assert!(profile.contains("data-ciphers-fallback AES-256-CBC\n"));
+    }
+
+    #[test]
+    fn does_not_duplicate_default_cipher_in_data_ciphers() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = b"client\ncipher AES-128-GCM\n";
+        stage_profile(&original[..], directory.path()).unwrap();
+        let profile = fs::read_to_string(directory.path().join("profile.ovpn")).unwrap();
+        assert!(profile.contains("data-ciphers AES-256-GCM:AES-128-GCM\n"));
+        assert!(profile.contains("data-ciphers-fallback AES-128-GCM\n"));
+    }
+
+    #[test]
+    fn preserves_explicit_data_ciphers_and_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = b"client\ncipher AES-256-CBC\ndata-ciphers AES-128-GCM:CHACHA20-POLY1305\ndata-ciphers-fallback AES-256-CBC\n";
+        stage_profile(&original[..], directory.path()).unwrap();
+        let profile = fs::read_to_string(directory.path().join("profile.ovpn")).unwrap();
+        assert_eq!(
+            profile.matches("data-ciphers ").count(),
+            1,
+            "unexpected data-ciphers line in {profile}"
+        );
+        assert!(profile.contains("data-ciphers AES-128-GCM:CHACHA20-POLY1305\n"));
+        assert!(profile.contains("data-ciphers-fallback AES-256-CBC\n"));
+        assert_eq!(profile.matches("data-ciphers-fallback").count(), 1);
+    }
+
+    #[test]
+    fn adds_missing_fallback_when_explicit_data_ciphers_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = b"client\ncipher AES-256-CBC\ndata-ciphers AES-128-GCM:CHACHA20-POLY1305\n";
+        stage_profile(&original[..], directory.path()).unwrap();
+        let profile = fs::read_to_string(directory.path().join("profile.ovpn")).unwrap();
+        assert_eq!(profile.matches("data-ciphers ").count(), 1);
+        assert!(profile.contains("data-ciphers AES-128-GCM:CHACHA20-POLY1305\n"));
+        assert!(profile.contains("data-ciphers-fallback AES-256-CBC\n"));
     }
 
     #[test]
