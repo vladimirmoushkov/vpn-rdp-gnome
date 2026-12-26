@@ -1,6 +1,7 @@
 --- a/freerdp_aad_handler.py
 +++ b/freerdp_aad_handler.py
-@@ -14,6 +14,7 @@
+@@ -13,8 +13,9 @@
+ Expected URL shape:
    ms-appx-web://Microsoft.AAD.BrokerPlugin/<client_id>?code=...&state=<freerdp_id>.<original_state>
  """
  import os
@@ -8,7 +9,9 @@
  import socket
  import sys
  import urllib.parse
-@@ -27,22 +28,23 @@
+
+@@ -26,24 +27,25 @@
+
      url = sys.argv[1]
      parsed = urllib.parse.urlparse(url)
 
@@ -39,25 +42,38 @@
                  sock.connect(sock_path)
                  sock.sendall(url.encode() + b"\n")
          except OSError as exc:
+             print(f"could not reach {sock_path}: {exc}", file=sys.stderr)
 --- a/xdg-aad-helper.py
 +++ b/xdg-aad-helper.py
-@@ -3,6 +3,7 @@
+@@ -2,10 +2,12 @@
+ """ XDG "native browser" AAD auth helper.
 
 
  """
 +import hashlib
  import json
  import os
++import re
  import shutil
-@@ -16,6 +17,7 @@
+ import socket
+ import subprocess
+ import sys
+@@ -15,8 +17,13 @@
+ import uuid
 
  DEFAULT_TIMEOUT_MS = 180000
  BROKER_SCHEME = "ms-appx-web://"
 +NATIVE_REDIRECT = "https://login.microsoftonline.com/common/oauth2/nativeclient"
++ENTRA_AUTHORITIES = (
++    "login.microsoftonline.com", "login.microsoftonline.us", "login.chinacloudapi.cn",
++)
++OAUTH_CODE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
  DESKTOP_FILE_NAME = "freerdp-aad-handler.desktop"
 
 
-@@ -178,8 +180,7 @@
+ def locate_handler_path() -> str | None:
+@@ -177,10 +184,9 @@
+             continue  # FreeRDP never set a state - drop the param entirely
          if value.startswith(prefix):
              restored.append((key, value[len(prefix):]))
          else:
@@ -67,7 +83,9 @@
              restored.append((key, value))
      new_query = urllib.parse.urlencode(restored)
      return urllib.parse.urlunparse(parsed._replace(query=new_query))
-@@ -192,6 +193,128 @@
+
+@@ -191,8 +197,154 @@
+         self.had_original_state = False
          self.cancelled = threading.Event()
 
 
@@ -97,6 +115,27 @@
 +                     or (len(query.get("error", [])) == 1 and bool(query["error"][0]) and "code" not in query)))
 +    except ValueError:
 +        return False
++
++
++def is_entra_authorize_url(url: str) -> bool:
++    try:
++        parts = urllib.parse.urlsplit(url)
++        return (parts.scheme == "https" and parts.hostname in ENTRA_AUTHORITIES
++                and (parts.port in (None, 443)) and not parts.username and not parts.password
++                and parts.path.endswith(("/oauth2/authorize", "/oauth2/v2.0/authorize")))
++    except ValueError:
++        return False
++
++
++def oauth_error_code(value: str) -> str:
++    return value if OAUTH_CODE_PATTERN.fullmatch(value) else "unknown"
++
++
++def oauth_error_detail(value: str) -> str:
++    # Never emit newlines, control characters or URL delimiters from untrusted IdP text.
++    cleaned = "".join(character if character.isprintable() and character not in "?&#=%"
++                      else " " for character in value)
++    return " ".join(cleaned.split())[:200]
 +
 +
 +def webview_request(url: str, redirect: str):
@@ -169,6 +208,7 @@
 +        profile = request["profile"]
 +        os.makedirs(profile, mode=0o700, exist_ok=True)
 +        if os.path.islink(profile) or os.stat(profile).st_mode & 0o077:
++            print("[vpn-rdp-entra] webview-profile-permissions", file=sys.stderr, flush=True)
 +            return {"result": "unavailable"}
 +        response = run_webview_session(request, state, deadline)
 +        if response is not None:
@@ -182,6 +222,7 @@
 +                try:
 +                    output, _ = child.communicate(input=payload, timeout=0.25)
 +                    if child.returncode != 0:
++                        print(f"[vpn-rdp-entra] webview-exit:{child.returncode}", file=sys.stderr, flush=True)
 +                        return {"result": "unavailable"}
 +                    result = json.loads(output)
 +                    return result if isinstance(result, dict) else {"result": "unavailable"}
@@ -189,14 +230,17 @@
 +                    payload = None
 +            child.kill()
 +            return {"result": "cancelled" if state.cancelled.is_set() else "timeout"}
-+    except (OSError, ValueError):
++    except (OSError, ValueError) as exc:
++        print(f"[vpn-rdp-entra] webview-error:{type(exc).__name__}", file=sys.stderr, flush=True)
 +        return {"result": "unavailable"}
 +
 +
  class Session:
      def __init__(self, channel: JsonRpcChannel):
          self.channel = channel
-@@ -209,11 +332,17 @@
+         self.lock = threading.Lock()
+@@ -208,29 +360,116 @@
+                 self.channel.send(make_error(msg_id, 1, "navigate_already_in_progress"))
                  return
              state = NavigateState(uuid.uuid4().hex[:12])
              self.current = state
@@ -207,6 +251,16 @@
 +                self.current = None
 
 -        title = params.get("title", "")
++    def handoff_to_system_browser(self, msg_id, reason: str | None = None) -> None:
++        # Native HTTPS redirects cannot reach the ms-appx-web:// broker handler in this FreeRDP
++        # process. system-browser-required makes service.rs restart FreeRDP with its broker
++        # redirect so the external browser flow below can complete the same token request.
++        if reason:
++            print(f"[vpn-rdp-entra] {reason}", file=sys.stderr, flush=True)
++        print("[vpn-rdp-entra] system-browser-required", file=sys.stderr, flush=True)
++        # FreeRDP treats other helper errors as permission to retry via a terminal prompt.
++        self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++
 +    def _navigate(self, msg_id, params: dict, state: NavigateState) -> None:
          url = params.get("url", "")
          redirect_uri = params.get("redirect_uri", "")
@@ -215,7 +269,7 @@
 
          user_agent = params.get("user_agent", "")
          if user_agent:
-@@ -221,15 +350,72 @@
+             print("[xdgopen-aad-helper] warning: user_agent was configured, but this helper "
                    "opens the system browser and cannot override its User-Agent; ignoring "
                    "user_agent", file=sys.stderr)
 
@@ -258,6 +312,9 @@
 +                print("[vpn-rdp-entra] load-failed", file=sys.stderr, flush=True)
 +                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
 +                return
++            if result.get("result") == "unavailable" and native and not silent_only:
++                self.handoff_to_system_browser(msg_id, "webview-unavailable")
++                return
 +            if result.get("result") in ("unavailable", "busy"):
 +                print("[vpn-rdp-entra] private-unavailable", file=sys.stderr, flush=True)
 +                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
@@ -268,16 +325,27 @@
 +                      "[vpn-rdp-entra] browser-timeout", file=sys.stderr, flush=True)
 +                self.channel.send(make_error(msg_id, 1, error))
 +                return
-+            if native and not silent_only and result.get("result") == "browser":
-+                # The external browser needs a new FreeRDP request with its own redirect.
-+                print("[vpn-rdp-entra] system-browser-required", file=sys.stderr, flush=True)
++            if native:
++                if not silent_only and result.get("result") == "browser":
++                    # The external browser needs a new FreeRDP request with its own redirect.
++                    self.handoff_to_system_browser(msg_id)
++                else:
++                    self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++                return
 +            if silent_only:
 +                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
 +                return
 +            state.freerdp_id = uuid.uuid4().hex[:12]
 +
 +        if native:
-+            self.channel.send(make_error(msg_id, 1, "user_cancelled"))
++            # webview_request() declined the embedded session for this native request. Hand off
++            # to external browser sign-in unless the request is silent-only or not Entra HTTPS.
++            prompt = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("prompt")
++            if "none" not in (prompt or []) and is_entra_authorize_url(url):
++                self.handoff_to_system_browser(msg_id, "webview-unavailable")
++            else:
++                print("[vpn-rdp-entra] webview-unavailable", file=sys.stderr, flush=True)
++                self.channel.send(make_error(msg_id, 1, "user_cancelled"))
 +            return
 +
 +        ensure_handler_installed()
@@ -292,7 +360,9 @@
          sock_path = os.path.join(runtime_dir, f"freerdp_aad_{state.freerdp_id}.sock")
          try:
              os.unlink(sock_path)
-@@ -245,11 +431,16 @@
+         except FileNotFoundError:
+@@ -244,13 +483,18 @@
+             os.chmod(sock_path, 0o600)
              server.listen(1)
              server.settimeout(0.5)
 
@@ -313,7 +383,9 @@
              while redirect_url is None and error is None:
                  if state.cancelled.is_set():
                      error = "user_cancelled"
-@@ -276,31 +467,38 @@
+                     break
+@@ -275,33 +519,49 @@
+                                 break
                              data += chunk
                      except socket.timeout:
                          pass
@@ -347,9 +419,17 @@
          qs = urllib.parse.parse_qs(parsed.query)
          if "error" in qs:
 -            message = qs["error"][0]
--            if "error_subcode" in qs:
++            code = oauth_error_code(qs["error"][0])
++            print(f"[vpn-rdp-entra] oauth-error:{code}", file=sys.stderr, flush=True)
+             if "error_subcode" in qs:
 -                message += ": " + qs["error_subcode"][0]
 -            self.channel.send(make_error(msg_id, 1, message))
++                subcode = oauth_error_code(qs["error_subcode"][0])
++                if subcode != "unknown":
++                    print(f"[vpn-rdp-entra] oauth-subcode:{subcode}", file=sys.stderr, flush=True)
++            detail = oauth_error_detail(qs.get("error_description", [""])[0])
++            if detail:
++                print(f"[vpn-rdp-entra] oauth-error-detail:{detail}", file=sys.stderr, flush=True)
 +            print("[vpn-rdp-entra] browser-denied", file=sys.stderr, flush=True)
 +            # FreeRDP treats other helper errors as permission to retry via a terminal prompt.
 +            self.channel.send(make_error(msg_id, 1, "user_cancelled"))
@@ -360,7 +440,9 @@
          self.channel.send(make_result(msg_id, {"status": "ok", "redirect_url": redirect_url}))
 
      def cancel(self) -> None:
-@@ -333,8 +531,7 @@
+         with self.lock:
+@@ -332,10 +592,9 @@
+         if method == "hello":
              channel.send(make_result(
                  msg_id, {"protocol_version": 1, "helper": "freerdp-xdgopen-aad-helper/1.0"}))
          elif method == "navigate":
@@ -370,7 +452,9 @@
          elif method == "cancel":
              session.cancel()
          elif method == "shutdown":
-@@ -346,6 +543,10 @@
+             session.shutdown(msg_id)
+@@ -345,8 +604,12 @@
+         # any other method: silently ignored, per the protocol's implementer notes
 
 
  def main() -> int:
@@ -381,7 +465,9 @@
      cmd_in_arg = None
      cmd_out_arg = None
      for arg in sys.argv[1:]:
-@@ -365,12 +566,13 @@
+         if arg.startswith("--cmdInFd="):
+@@ -364,13 +627,14 @@
+     except ValueError as exc:
          print(f"[xdgopen-aad-helper] {exc}", file=sys.stderr)
          return 1
 

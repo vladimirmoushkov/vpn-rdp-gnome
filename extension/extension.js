@@ -35,6 +35,7 @@ export default class VpnRdpGnome extends Extension {
         menu.addAction('Preferences', () => this.openPreferences(), 'emblem-system-symbolic');
         Main.panel.addToStatusArea(this.uuid, this._indicator);
         this._show('', '', 'VPN disconnected');
+        this._statusErrorLogged = false;
         this._refresh();
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
             this._refresh();
@@ -68,12 +69,17 @@ export default class VpnRdpGnome extends Extension {
         try {
             const [vpn, rdp, message] = await request('GetStatus', cancel);
             if (cancel.is_cancelled()) return;
+            this._statusErrorLogged = false;
             this._show(vpn, rdp, message);
             const active = rdp === 'open' || rdp === 'signed-in';
             const [pid] = active ? await request('GetWindowPid', cancel).catch(() => [0]) : [0];
             if (!cancel.is_cancelled()) this._effects.setPid(pid);
-        } catch {
+        } catch (error) {
             if (!cancel.is_cancelled()) {
+                if (!this._statusErrorLogged) {
+                    console.error('VPN Remote Desktop status refresh failed:', error.message);
+                    this._statusErrorLogged = true;
+                }
                 this._effects.setPid(0);
                 this._show('', '', 'VPN service unavailable');
             }
