@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.5.10-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.5.11-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.5.10
+  --source-ref refs/tags/v0.5.11
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.5.10-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.5.11-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.5.10-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.5.11-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.5.10.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.5.11.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -41,19 +41,19 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 ## Connect
 
 1. In **General**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
-2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. For a work account, keep **Use saved TOTP seed** off. Enter the VPN password and a current code from a separate authenticator in the NetworkManager prompt.
+2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. Enter your password in **VPN password** and select **Save** to store it in GNOME Keyring for that account (or leave it unsaved to be prompted at sign-in). For a work account, keep **Use saved credentials and password prompt** off so you enter the password and a current code from a separate authenticator in the NetworkManager prompt.
 3. In **Remote Desktop**, choose **Classic Windows** or **Microsoft Entra**, then enter the port and username. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
 4. When the Windows PC is available, choose **Connect VPN + RDP** on **General** or in the top-bar menu. If the VPN is already up, choose **Connect RDP**. Use **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
 
-For a profile that permits local authenticator enrollment, save the TOTP seed in GNOME Keyring and enable **Use saved TOTP seed**. Enter a Base32 seed or use the `hex:` prefix and match the enrollment algorithm and period. The app prompts for the VPN password, adds a fresh code and gives the combined credential to NetworkManager once. **Remember this password in GNOME Keyring** saves it in the default persistent keyring, so it remains available after sign-out and restart. You can uncheck it in the prompt or remove it in VPN preferences. The saved password and TOTP seed are both accessible to your signed-in account. A password previously remembered for the current session is saved persistently the next time it is used.
+For a profile that permits local authenticator enrollment, save the TOTP seed in GNOME Keyring and enable **Use saved credentials and password prompt**. Enter a Base32 seed or use the `hex:` prefix and match the enrollment algorithm and period. Save the VPN password in the **VPN password** row or enter it in the sign-in prompt; **Remember this password in GNOME Keyring** in the prompt saves it persistently, while the password row only saves when you select **Save**. The app adds a fresh six-digit code from the saved seed and gives the combined credential to NetworkManager once. Saved passwords are stored per profile and VPN username in the default persistent keyring, so they remain available after sign-out and restart. Use **Remove** on the **Password in Keyring** row to clear a saved password and get a fresh password prompt on the next sign-in. The saved password and TOTP seed are both accessible to your signed-in account. If a saved password is rejected by the VPN server, the next interactive sign-in prompts for a new password instead of silently reusing the rejected one.
 
-To switch an existing work profile to a separate authenticator, verify that the separate device can generate usable codes. Turn off **Use saved TOTP seed**, then use **Remove** on the TOTP seed and legacy password rows to clear both entries for the selected profile.
+To switch an existing work profile to a separate authenticator, verify that the separate device can generate usable codes. Turn off **Use saved credentials and password prompt**, then use **Remove** on the TOTP seed and Password in Keyring rows to clear both entries for the selected profile and account.
 
 **General → VPN routing → VPN subnet** is blank by default. The VPN then routes only to the desktop IP using an IPv4 `/32` or IPv6 `/128` route. To reach a network through the tunnel, enter its subnet, such as `10.20.0.0/16` or `10.20.0.0/255.255.0.0`, apply it and reconnect the VPN. The app adds an individual route for any desktop IP outside that subnet.
 
 The original profile is staged privately and imported through NetworkManager. NetworkManager maintains a separate route for the OpenVPN transport endpoint. The app ignores VPN-pushed routes and DNS, checks IPv4 and IPv6 default routes, and verifies TCP reachability through the tunnel before launching FreeRDP. Closing RDP leaves the VPN connected. Disconnecting the VPN or losing its route closes the FreeRDP client launched by the app.
 
-**Start VPN with the GNOME session** starts the VPN at GNOME login. **Recover VPN after a network interruption** starts sign-in once the network returns. Enter your credentials when prompted. The app shows desktop notifications for connection steps, slow operations, and failures. If systemd-resolved has cached a failed VPN server lookup but an uncached lookup succeeds, the app refreshes its DNS cache and retries. If the server name still cannot be resolved, check the network DNS and the server address in the selected OpenVPN profile. If another sign-in failure occurs while the network is up, choose **Connect VPN** to retry. Choosing **Disconnect VPN** cancels recovery for the current service run.
+**Start VPN with the GNOME session** starts the VPN at GNOME login. **Recover VPN after a network interruption** starts sign-in once the network returns. Enter your credentials when prompted. The app shows desktop notifications for connection steps and slow operations (transient), and persistent high-urgency desktop notifications for sign-in and connection failures so errors remain in the notification tray. Failures and secret-agent decisions are also written to the user journal (`journalctl --user -u vpn-rdp-gnome.service -u vpn-rdp-entra.service`), without logging passwords or TOTP seeds. If systemd-resolved has cached a failed VPN server lookup but an uncached lookup succeeds, the app refreshes its DNS cache and retries. If the server name still cannot be resolved, check the network DNS and the server address in the selected OpenVPN profile. If another sign-in failure occurs while the network is up, choose **Connect VPN** to retry. Choosing **Disconnect VPN** cancels recovery for the current service run.
 
 **Restore VPN after sleep** reconnects a VPN that was active before sleep once the uplink is available. If a new VPN sign-in needs credentials, complete the VPN prompt. The app keeps the existing RDP session when the same tunnel and route survive wake. It waits for **Connect RDP** after a tunnel replacement or a Windows session disconnect, since a fresh sign-in could interrupt someone using the Windows PC.
 

@@ -30,10 +30,13 @@ impl Algorithm {
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Read an enrollment seed from standard input and save it in GNOME Keyring.
+    /// Read a TOTP seed or saved VPN password from standard input and save it in GNOME Keyring.
     Store {
         #[arg(long)]
         profile: PathBuf,
+        /// VPN username (required with --kind saved-password).
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long, value_enum, default_value_t = Algorithm::Sha1)]
         algorithm: Algorithm,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(10..=300))]
@@ -45,6 +48,9 @@ pub enum Action {
     Status {
         #[arg(long)]
         profile: PathBuf,
+        /// VPN username (required with --kind saved-password).
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
@@ -52,6 +58,9 @@ pub enum Action {
     Forget {
         #[arg(long)]
         profile: PathBuf,
+        /// VPN username (required with --kind saved-password).
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
@@ -71,7 +80,6 @@ pub enum Kind {
     VpnPassword,
     #[value(skip)]
     SessionPassword,
-    #[value(skip)]
     SavedPassword,
 }
 
@@ -90,10 +98,20 @@ pub fn run(action: Action) -> Result<()> {
     match action {
         Action::Store {
             profile,
+            user,
             algorithm,
             period,
             kind,
         } => {
+            if matches!(kind, Kind::SavedPassword) {
+                let user = password_user(user.as_deref())?;
+                let mut input = Zeroizing::new(String::new());
+                std::io::stdin().take(4097).read_to_string(&mut input)?;
+                let password = password_input(input)?;
+                remember_password(&profile, user, &password)?;
+                println!("Saved in GNOME Keyring");
+                return Ok(());
+            }
             ensure!(
                 matches!(kind, Kind::TotpSeed),
                 "Enter the VPN password at sign-in. Use Forget to remove a password saved by an older release."
@@ -108,18 +126,28 @@ pub fn run(action: Action) -> Result<()> {
             store(tool("store", &profile, kind)?, value.as_bytes())?;
             println!("Saved in GNOME Keyring");
         }
-        Action::Status { profile, kind } => {
-            println!(
-                "{}",
-                if value(&profile, kind)?.is_some() {
-                    "saved"
-                } else {
-                    "unavailable"
-                }
-            );
+        Action::Status {
+            profile,
+            user,
+            kind,
+        } => {
+            let saved = if matches!(kind, Kind::SavedPassword) {
+                remembered_password(&profile, password_user(user.as_deref())?)?.is_some()
+            } else {
+                value(&profile, kind)?.is_some()
+            };
+            println!("{}", if saved { "saved" } else { "unavailable" });
         }
-        Action::Forget { profile, kind } => {
-            forget(&profile, kind)?;
+        Action::Forget {
+            profile,
+            user,
+            kind,
+        } => {
+            if matches!(kind, Kind::SavedPassword) {
+                forget_password_entry(&profile, password_user(user.as_deref())?, kind)?;
+            } else {
+                forget(&profile, kind)?;
+            }
             println!("Saved credential removed");
         }
         Action::ForgetPassword { profile, user } => {
@@ -130,21 +158,49 @@ pub fn run(action: Action) -> Result<()> {
     Ok(())
 }
 
+fn password_user(user: Option<&str>) -> Result<&str> {
+    let user = user.unwrap_or_default();
+    ensure!(
+        !user.trim().is_empty(),
+        "Pass a non-empty --user with --kind saved-password"
+    );
+    Ok(user)
+}
+
+fn password_input(mut input: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    ensure!(input.len() <= 4096, "Credential is too long");
+    if input.ends_with('\n') {
+        input.pop();
+        if input.ends_with('\r') {
+            input.pop();
+        }
+    }
+    validate_password(&input)?;
+    Ok(input)
+}
+
 fn store(mut command: Command, value: &[u8]) -> Result<()> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    child
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Could not contact GNOME Keyring")?;
+    let written = child
         .stdin
         .take()
         .context("Could not open the keyring input pipe")?
-        .write_all(value)?;
-    ensure!(
-        child.wait()?.success(),
-        "GNOME Keyring could not save the credential"
-    );
+        .write_all(value);
+    let output = child
+        .wait_with_output()
+        .context("Could not finish saving to GNOME Keyring")?;
+    if !output.status.success() {
+        return Err(tool_error(
+            "GNOME Keyring could not save the credential",
+            &output.stderr,
+        ));
+    }
+    written.context("Could not write to GNOME Keyring")?;
     Ok(())
 }
 
@@ -181,13 +237,21 @@ pub fn remember_password(profile: &Path, user: &str, password: &str) -> Result<(
 
 pub fn forget_remembered_password(profile: &Path, user: &str) -> Result<()> {
     for kind in [Kind::SavedPassword, Kind::SessionPassword] {
-        if read_value(password_tool("lookup", profile, user, kind)?)?.is_some() {
-            let result = password_tool("clear", profile, user, kind)?.output()?;
-            ensure!(
-                result.status.success()
-                    || read_value(password_tool("lookup", profile, user, kind)?)?.is_none(),
-                "GNOME Keyring could not remove the remembered VPN password"
-            );
+        forget_password_entry(profile, user, kind)?;
+    }
+    Ok(())
+}
+
+fn forget_password_entry(profile: &Path, user: &str, kind: Kind) -> Result<()> {
+    if read_value(password_tool("lookup", profile, user, kind)?)?.is_some() {
+        let result = password_tool("clear", profile, user, kind)?.output()?;
+        let removed = result.status.success()
+            || read_value(password_tool("lookup", profile, user, kind)?)?.is_none();
+        if !removed {
+            return Err(tool_error(
+                "GNOME Keyring could not remove the remembered VPN password",
+                &result.stderr,
+            ));
         }
     }
     Ok(())
@@ -196,10 +260,13 @@ pub fn forget_remembered_password(profile: &Path, user: &str) -> Result<()> {
 pub fn forget(profile: &Path, kind: Kind) -> Result<()> {
     if value(profile, kind)?.is_some() {
         let result = tool("clear", profile, kind)?.output()?;
-        ensure!(
-            result.status.success() || value(profile, kind)?.is_none(),
-            "GNOME Keyring could not remove the credential"
-        );
+        let removed = result.status.success() || value(profile, kind)?.is_none();
+        if !removed {
+            return Err(tool_error(
+                "GNOME Keyring could not remove the credential",
+                &result.stderr,
+            ));
+        }
     }
     Ok(())
 }
@@ -306,14 +373,26 @@ fn read_value(mut command: Command) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let output = command
         .output()
         .context("Could not contact GNOME Keyring")?;
-    let value = Zeroizing::new(output.stdout);
     if !output.status.success() {
         if output.status.code() == Some(1) && output.stderr.is_empty() {
             return Ok(None);
         }
-        bail!("GNOME Keyring is locked or unavailable");
+        return Err(tool_error(
+            "GNOME Keyring is locked or unavailable",
+            &output.stderr,
+        ));
     }
-    Ok(Some(value))
+    Ok(Some(Zeroizing::new(output.stdout)))
+}
+
+fn tool_error(message: &str, stderr: &[u8]) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        anyhow::anyhow!("{message}")
+    } else {
+        anyhow::anyhow!("{message}: {stderr}")
+    }
 }
 
 pub fn validate_password(password: &str) -> Result<()> {
@@ -378,11 +457,19 @@ fn code(key: &[u8], algorithm: Algorithm, counter: u64) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        action: Action,
+    }
 
     #[test]
     fn refuses_to_store_a_vpn_password() {
         let error = run(Action::Store {
             profile: PathBuf::from("/unused.ovpn"),
+            user: None,
             algorithm: Algorithm::Sha1,
             period: 30,
             kind: Kind::VpnPassword,
@@ -393,6 +480,168 @@ mod tests {
                 .to_string()
                 .starts_with("Enter the VPN password at sign-in")
         );
+    }
+
+    #[test]
+    fn saved_password_cli_accepts_saved_password_and_keeps_legacy_kinds() {
+        let parsed = TestCli::try_parse_from([
+            "vpn-rdp-gnome",
+            "store",
+            "--profile",
+            "/tmp/vpn.ovpn",
+            "--user",
+            "alice",
+            "--kind",
+            "saved-password",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.action,
+            Action::Store {
+                kind: Kind::SavedPassword,
+                ..
+            }
+        ));
+
+        for action in [
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "status",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--user",
+                "alice",
+                "--kind",
+                "saved-password",
+            ]),
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "forget",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--user",
+                "alice",
+                "--kind",
+                "saved-password",
+            ]),
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "forget-password",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--user",
+                "alice",
+            ]),
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "forget",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--kind",
+                "vpn-password",
+            ]),
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "store",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--kind",
+                "totp-seed",
+            ]),
+        ] {
+            assert!(action.is_ok());
+        }
+        assert!(Kind::from_str("session-password", false).is_err());
+    }
+
+    #[test]
+    fn saved_password_actions_require_a_non_empty_user_before_keyring_access() {
+        assert!(password_user(Some("alice")).is_ok());
+        assert!(password_user(None).is_err());
+        assert!(password_user(Some("")).is_err());
+        assert!(password_user(Some("  ")).is_err());
+
+        let profile = PathBuf::from("/unused.ovpn");
+        assert!(
+            run(Action::Store {
+                profile: profile.clone(),
+                user: None,
+                algorithm: Algorithm::Sha1,
+                period: 30,
+                kind: Kind::SavedPassword,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("--user")
+        );
+        assert!(
+            run(Action::Status {
+                profile: profile.clone(),
+                user: Some(String::new()),
+                kind: Kind::SavedPassword,
+            })
+            .is_err()
+        );
+        assert!(
+            run(Action::Forget {
+                profile,
+                user: None,
+                kind: Kind::SavedPassword,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn saved_password_input_strips_newlines_and_validates_length() {
+        assert_eq!(
+            password_input(Zeroizing::new("test-pass\n".into()))
+                .unwrap()
+                .as_str(),
+            "test-pass"
+        );
+        assert_eq!(
+            password_input(Zeroizing::new("test-pass\r\n".into()))
+                .unwrap()
+                .as_str(),
+            "test-pass"
+        );
+        assert_eq!(
+            password_input(Zeroizing::new("test-pass".into()))
+                .unwrap()
+                .as_str(),
+            "test-pass"
+        );
+        assert!(password_input(Zeroizing::new("\n".into())).is_err());
+        assert!(password_input(Zeroizing::new("two\nlines".into())).is_err());
+        assert!(password_input(Zeroizing::new("x".repeat(1024) + "\n")).is_ok());
+        assert!(password_input(Zeroizing::new("x".repeat(1025))).is_err());
+    }
+
+    #[test]
+    fn keyring_errors_include_stderr_but_never_stdin() {
+        fn shell(script: &str) -> Command {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        }
+
+        let output_error = read_value(shell("printf 'daemon locked' >&2; exit 2"))
+            .unwrap_err()
+            .to_string();
+        assert!(output_error.contains("GNOME Keyring is locked or unavailable: daemon locked"));
+
+        let missing = read_value(shell("exit 1")).unwrap();
+        assert!(missing.is_none());
+
+        let store_error = store(
+            shell("cat >/dev/null; printf 'collection locked' >&2; exit 2"),
+            b"private-test-password",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(store_error.contains("collection locked"));
+        assert!(!store_error.contains("private-test-password"));
     }
 
     #[test]

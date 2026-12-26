@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.10
+Version:        0.5.11
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,6 +53,11 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sat Dec 26 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.11-1
+- Add a VPN password field in Preferences and re-prompt after saved-password rejection.
+- Send persistent high-urgency failure notifications and log errors to the user journal.
+- Fall back to browser Entra sign-in when the embedded WebView session is unavailable.
+
 * Sun Dec 13 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.10-1
 - Reuse an approved Entra certificate when its key persists across renewals.
 - Require explicit server-auth usage and re-check the store around the swap.

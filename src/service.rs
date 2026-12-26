@@ -196,6 +196,29 @@ mod target_tests {
             .is_none()
         );
     }
+
+    #[test]
+    fn normal_notifications_clear_the_error_flag() {
+        let status = Mutex::new(State::default());
+        notify_error(&status, "VPN sign-in failed");
+        {
+            let state = status.lock().unwrap();
+            assert_eq!(state.message, "VPN sign-in failed");
+            assert!(state.error);
+        }
+        notify(&status, "Signing in again…");
+        assert!(!status.lock().unwrap().error);
+    }
+
+    #[test]
+    fn rejected_saved_password_only_prompts_for_interactive_connect() {
+        assert!(!State::default().rejected_saved_password);
+        assert!(ensure_password_prompt_allowed(false, false).is_ok());
+        assert!(ensure_password_prompt_allowed(false, true).is_ok());
+        assert!(ensure_password_prompt_allowed(true, true).is_ok());
+        let error = ensure_password_prompt_allowed(true, false).unwrap_err();
+        assert!(error.to_string().contains("Choose Connect VPN"));
+    }
 }
 
 #[derive(Default)]
@@ -208,6 +231,8 @@ struct State {
     vpn: &'static str,
     rdp: &'static str,
     message: String,
+    error: bool,
+    rejected_saved_password: bool,
     window_pid: u32,
 }
 
@@ -218,6 +243,8 @@ impl Default for State {
             vpn: "off",
             rdp: "closed",
             message: String::new(),
+            error: false,
+            rejected_saved_password: false,
             window_pid: 0,
         }
     }
@@ -323,6 +350,7 @@ impl Manager {
             session.intent.cancelled.store(true, Ordering::Relaxed);
             state.vpn = "disconnecting";
             state.message = "Closing the VPN…".into();
+            state.error = false;
         }
     }
 
@@ -375,19 +403,25 @@ impl Manager {
             "Preparing the split-tunnel VPN…"
         }
         .into();
+        state.error = false;
         let status = self.status.clone();
         std::thread::spawn(move || {
             let result = run_session(&settings, subnet, &status, receiver, &intent, mode);
+            let (message, is_error) = match result {
+                Ok(()) => ("VPN disconnected".into(), false),
+                Err(_) if intent.cancelled() => ("VPN disconnected".into(), false),
+                Err(error) => {
+                    eprintln!("VPN session failed: {error:#}");
+                    (error.to_string(), true)
+                }
+            };
             let mut state = status.lock().unwrap();
             state.session = None;
             state.vpn = "off";
             state.rdp = "closed";
             state.window_pid = 0;
-            state.message = match result {
-                Ok(()) => "VPN disconnected".into(),
-                Err(_) if intent.cancelled() => "VPN disconnected".into(),
-                Err(error) => error.to_string(),
-            };
+            state.message = message;
+            state.error = is_error;
         });
         Ok(())
     }
@@ -415,6 +449,7 @@ impl Manager {
             if opening {
                 state.rdp = "opening";
                 state.message = "Checking the route to Remote Desktop…".into();
+                state.error = false;
             }
             return Ok(());
         }
@@ -469,34 +504,40 @@ fn announce_progress(
     stopping: &AtomicBool,
 ) {
     const INTERFACE: &str = "org.freedesktop.Notifications";
-    let Ok(notifications) = zbus::blocking::Proxy::new(
+    let notifications = match zbus::blocking::Proxy::new(
         connection,
         INTERFACE,
         "/org/freedesktop/Notifications",
         INTERFACE,
-    ) else {
-        return;
+    ) {
+        Ok(notifications) => notifications,
+        Err(error) => {
+            eprintln!("Could not connect to the notification service: {error}");
+            return;
+        }
     };
     let mut last_message = String::new();
+    let mut last_error = false;
     let mut changed_at = Instant::now();
     let mut reminded = false;
     let mut notification = 0u32;
-    let hints = std::collections::HashMap::from([("transient", zbus::zvariant::Value::from(true))]);
     while !stopping.load(Ordering::Relaxed) {
-        let (message, busy) = {
+        let (message, busy, error) = {
             let state = status.lock().unwrap();
             (
                 state.message.clone(),
                 matches!(state.vpn, "connecting" | "recovering" | "disconnecting")
                     || state.rdp == "opening",
+                state.error,
             )
         };
-        let changed = message != last_message;
+        let changed = message != last_message || error != last_error;
         if changed {
             changed_at = Instant::now();
             reminded = false;
         }
-        let remind = busy
+        let remind = !error
+            && busy
             && !reminded
             && changed_at.elapsed() >= Duration::from_secs(20)
             && !["Enter", "Complete", "Review"]
@@ -511,6 +552,11 @@ fn announce_progress(
                 body.push_str("\nThis step is still in progress.");
                 reminded = true;
             }
+            let hints = if error {
+                std::collections::HashMap::from([("urgency", zbus::zvariant::Value::from(2u8))])
+            } else {
+                std::collections::HashMap::from([("transient", zbus::zvariant::Value::from(true))])
+            };
             let result = notifications.call::<_, _, u32>(
                 "Notify",
                 &(
@@ -524,8 +570,12 @@ fn announce_progress(
                     -1i32,
                 ),
             );
-            notification = result.unwrap_or_default();
+            match result {
+                Ok(id) => notification = id,
+                Err(call_error) => eprintln!("Could not send notification: {call_error}"),
+            }
             last_message = message;
+            last_error = error;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -555,7 +605,15 @@ fn observe_sleep(status: &Mutex<State>) -> Result<()> {
 }
 
 fn notify(status: &Mutex<State>, message: impl Into<String>) {
-    status.lock().unwrap().message = message.into();
+    let mut status = status.lock().unwrap();
+    status.message = message.into();
+    status.error = false;
+}
+
+fn notify_error(status: &Mutex<State>, message: impl Into<String>) {
+    let mut status = status.lock().unwrap();
+    status.message = message.into();
+    status.error = true;
 }
 
 struct Registered(Profile);
@@ -685,7 +743,7 @@ impl RemoteDesktop {
                 {
                     self.startup_failure = Some(failure);
                     if matches!(failure, DesktopFailure::Entra(_)) {
-                        notify(status, failure.message());
+                        notify_error(status, failure.message());
                     }
                 }
                 Some(DesktopEvent::DesktopReady | DesktopEvent::SignedIn) => {
@@ -699,6 +757,7 @@ impl RemoteDesktop {
                         } else {
                             ("open", "Remote Desktop connected".into())
                         };
+                        state.error = false;
                     }
                 }
                 Some(_) => (),
@@ -786,6 +845,7 @@ fn run_session(
     let mut retry_at = Instant::now();
     loop {
         let background = (login || recovering) && !resuming;
+        let interactive = !login && !recovering && !resuming;
         let cancelled = || {
             intent.cancelled()
                 || (recovering
@@ -794,7 +854,14 @@ fn run_session(
         if (login || recovering) && !wait_for_uplink(retry_at, cancelled) {
             return Ok(());
         }
-        let vpn = match connect_vpn(settings, &routes, status, background, cancelled) {
+        let vpn = match connect_vpn(
+            settings,
+            &routes,
+            status,
+            background,
+            interactive,
+            cancelled,
+        ) {
             Ok(Some(tunnel)) => tunnel,
             Ok(None) => {
                 retry_at = Instant::now() + Duration::from_secs(5);
@@ -831,6 +898,8 @@ fn run_session(
                 "VPN connected. Choose Connect RDP when the Windows PC is available."
             }
             .into();
+            state.error = false;
+            state.rejected_saved_password = false;
             if desktop_deadline
                 .take()
                 .is_some_and(|deadline| Instant::now() < deadline)
@@ -876,6 +945,7 @@ fn run_session(
                 "VPN connection lost. Waiting for the network to recover…"
             }
             .into();
+            state.error = false;
         }
         drop(vpn);
         recovering = true;
@@ -923,6 +993,7 @@ fn connect_vpn(
     routes: &[IpNet],
     status: &Mutex<State>,
     background: bool,
+    interactive: bool,
     cancelled: impl Fn() -> bool + Copy,
 ) -> Result<Option<VpnTunnel>> {
     notify(
@@ -936,7 +1007,7 @@ fn connect_vpn(
         Some(&runtime_dir()?),
     )?;
     let (saved_sign_in, remember_failed, retry_without_prompt) = if settings.use_keyring {
-        credential_with_saved_code(settings, status, cancelled)?
+        credential_with_saved_code(settings, status, cancelled, interactive)?
     } else {
         (None, false, true)
     };
@@ -981,9 +1052,13 @@ fn connect_vpn(
     }
     if let Err(error) = result {
         let mut message = error.to_string();
-        if error.is::<vpn_sign_in::CredentialsRejected>() && used_saved_code && retry_without_prompt
-        {
-            message.push_str(" To replace the saved password, remove it in VPN Preferences.");
+        if error.is::<vpn_sign_in::CredentialsRejected>() && used_saved_code {
+            status.lock().unwrap().rejected_saved_password = true;
+            if !message.contains("Connect VPN again to enter a new password") {
+                message.push_str(
+                    " Choose Connect VPN again to enter a new password, or update it in VPN Preferences.",
+                );
+            }
         }
         if remember_failed {
             message.push_str(" GNOME Keyring could not remember the VPN password.");
@@ -1040,11 +1115,12 @@ fn watch_vpn(
                     status,
                     "closed",
                     "VPN awake. Choose Connect RDP when the Windows PC is available.",
+                    false,
                 );
             }
         }
         if !vpn.active() {
-            set_desktop(status, "closed", "VPN connection lost.");
+            set_desktop(status, "closed", "VPN connection lost.", true);
             return Ok(Some(
                 wake_deadline.is_some_and(|deadline| Instant::now() < deadline),
             ));
@@ -1059,6 +1135,7 @@ fn watch_vpn(
                     status,
                     "closed",
                     "Remote Desktop closed because its VPN route changed.",
+                    true,
                 );
                 desktop = None;
             } else {
@@ -1085,9 +1162,12 @@ fn watch_vpn(
                                 notify(status, desktop_start_message(settings, stage));
                                 desktop = Some(client);
                             }
-                            Err(error) => set_desktop(status, "closed", error.to_string()),
+                            Err(error) => {
+                                set_desktop(status, "closed", error.to_string(), true);
+                            }
                         }
                     } else {
+                        let failed = !client.ready || exit.is_some_and(|status| !status.success());
                         let message = client.exit_message(exit);
                         if !client.ready {
                             if let Some(exit) = exit {
@@ -1096,7 +1176,7 @@ fn watch_vpn(
                                 eprintln!("FreeRDP startup — {message}");
                             }
                         }
-                        set_desktop(status, "closed", message);
+                        set_desktop(status, "closed", message, failed);
                         desktop = None;
                     }
                 }
@@ -1139,7 +1219,7 @@ fn watch_vpn(
                         notify(status, desktop_start_message(settings, client.stage));
                         desktop = Some(client);
                     }
-                    Err(error) => set_desktop(status, "closed", error.to_string()),
+                    Err(error) => set_desktop(status, "closed", error.to_string(), true),
                 }
             }
             Ok(DesktopAction::Open(..)) => (),
@@ -1149,6 +1229,7 @@ fn watch_vpn(
                     status,
                     "closed",
                     "Remote Desktop closed. VPN stays connected.",
+                    false,
                 );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -1158,10 +1239,16 @@ fn watch_vpn(
     Ok(None)
 }
 
-fn set_desktop(status: &Mutex<State>, desktop: &'static str, message: impl Into<String>) {
+fn set_desktop(
+    status: &Mutex<State>,
+    desktop: &'static str,
+    message: impl Into<String>,
+    error: bool,
+) {
     let mut status = status.lock().unwrap();
     status.rdp = desktop;
     status.message = message.into();
+    status.error = error;
     if desktop == "closed" {
         status.window_pid = 0;
     }
@@ -1452,18 +1539,24 @@ fn is_logon(line: &str) -> bool {
         })
 }
 
+type SavedSignIn = (Option<(Zeroizing<String>, keyring::Seed)>, bool, bool);
+
 fn credential_with_saved_code(
     settings: &Settings,
     status: &Mutex<State>,
     cancelled: impl Fn() -> bool + Copy,
-) -> Result<(Option<(Zeroizing<String>, keyring::Seed)>, bool, bool)> {
+    interactive: bool,
+) -> Result<SavedSignIn> {
     let profile = &settings.profile;
+    let rejected_saved_password = status.lock().unwrap().rejected_saved_password;
+    ensure_password_prompt_allowed(rejected_saved_password, interactive)?;
     notify(status, "Checking GNOME Keyring for your VPN sign-in…");
     let seed = match keyring::forget(profile, keyring::Kind::VpnPassword)
         .and_then(|()| keyring::lookup(profile))
     {
         Ok(seed) => seed,
-        Err(_) => {
+        Err(error) => {
+            eprintln!("GNOME Keyring is unavailable for VPN sign-in: {error:#}");
             notify(
                 status,
                 "GNOME Keyring is unavailable. Use the manual VPN prompt.",
@@ -1474,26 +1567,64 @@ fn credential_with_saved_code(
     let Some(seed) = seed else {
         return Ok((None, false, true));
     };
-    let (password, remember_failed, retry_without_prompt) =
+    let remembered = if rejected_saved_password {
+        None
+    } else {
         match keyring::remembered_password(profile, &settings.vpn_user) {
-            Ok(Some((password, persistent))) => {
-                let failed = !persistent
-                    && keyring::remember_password(profile, &settings.vpn_user, &password).is_err();
-                (password, failed, true)
+            Ok(remembered) => remembered,
+            Err(error) => {
+                eprintln!(
+                    "Could not read the remembered VPN password from GNOME Keyring: {error:#}"
+                );
+                None
             }
-            _ => {
-                notify(status, "Enter the VPN password to use the saved code.");
-                let (password, remember) = prompt_password(cancelled)?;
-                let failed = remember
-                    && keyring::remember_password(profile, &settings.vpn_user, &password).is_err();
-                (password, failed, remember && !failed)
-            }
-        };
+        }
+    };
+    let (password, remember_failed, retry_without_prompt) = match remembered {
+        Some((password, persistent)) => {
+            let failed = !persistent
+                && !remember_password_in_keyring(profile, &settings.vpn_user, &password);
+            (password, failed, true)
+        }
+        None => {
+            notify(
+                status,
+                if rejected_saved_password {
+                    "The saved password was rejected. Enter a new VPN password."
+                } else {
+                    "Enter the VPN password to use the saved code."
+                },
+            );
+            let (password, remember) = prompt_password(cancelled)?;
+            let failed =
+                remember && !remember_password_in_keyring(profile, &settings.vpn_user, &password);
+            status.lock().unwrap().rejected_saved_password = false;
+            (password, failed, remember && !failed)
+        }
+    };
     Ok((
         Some((password, seed)),
         remember_failed,
         retry_without_prompt,
     ))
+}
+
+fn ensure_password_prompt_allowed(rejected: bool, interactive: bool) -> Result<()> {
+    ensure!(
+        !rejected || interactive,
+        "The saved VPN password was rejected. Choose Connect VPN to enter a new password."
+    );
+    Ok(())
+}
+
+fn remember_password_in_keyring(profile: &std::path::Path, user: &str, password: &str) -> bool {
+    match keyring::remember_password(profile, user, password) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Could not remember the VPN password in GNOME Keyring: {error:#}");
+            false
+        }
+    }
 }
 
 fn prompt_password(cancelled: impl Fn() -> bool) -> Result<(Zeroizing<String>, bool)> {
@@ -1504,7 +1635,7 @@ fn prompt_password(cancelled: impl Fn() -> bool) -> Result<(Zeroizing<String>, b
         .arg("-m")
         .arg(script)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .context("Could not open the VPN password prompt")?;
     let output = child
