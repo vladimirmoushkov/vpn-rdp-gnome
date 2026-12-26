@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Active";
-const NEW_CODE: &str = "The VPN server requested new credentials. Check the VPN password and saved code, then choose Connect VPN again.";
+const NEW_CODE: &str = "The VPN server rejected the credentials. Choose Connect VPN again to enter a new password, or update it in VPN Preferences.";
 type Settings = HashMap<String, HashMap<String, OwnedValue>>;
 
 #[derive(Debug)]
@@ -30,7 +30,6 @@ impl std::error::Error for CredentialsRejected {}
 #[zbus(prefix = "org.freedesktop.NetworkManager.SecretAgent")]
 enum AgentError {
     NoSecrets(String),
-    UserCanceled(String),
     Failed(String),
 }
 
@@ -53,20 +52,37 @@ impl Agent {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<Settings, AgentError> {
         // NetworkManager first looks for stored secrets without allowing interaction.
-        if header.sender() != Some(&*self.manager)
-            || connection_path != *self.profile
-            || setting_name != "vpn"
-            || flags & 3 == 0
-            || (!hints.is_empty() && !hints.iter().any(|hint| hint == "password"))
-        {
+        let sender_matches = header.sender() == Some(&*self.manager);
+        let connection_matches = connection_path == *self.profile;
+        eprintln!(
+            "GetSecrets requested: setting={setting_name} flags={flags} hints={hints:?} password_available={} sender_matches={sender_matches} connection_matches={connection_matches}",
+            self.password.is_some()
+        );
+        let rejection = if !sender_matches {
+            Some("sender is not NetworkManager")
+        } else if !connection_matches {
+            Some("connection path does not match")
+        } else if setting_name != "vpn" {
+            Some("setting is not vpn")
+        } else if flags & 3 == 0 {
+            Some("interaction is not allowed")
+        } else if !hints.is_empty() && !hints.iter().any(|hint| hint == "password") {
+            Some("password is not among the hints")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            eprintln!("GetSecrets rejected: {reason}");
             return Err(AgentError::NoSecrets("No secret for this request".into()));
         }
         let Some(password) = self.password.take() else {
+            eprintln!(
+                "GetSecrets rejected: the VPN credential was already supplied and a fresh code is required"
+            );
             self.needs_new_code.store(true, Ordering::Relaxed);
-            return Err(AgentError::UserCanceled(
-                "A fresh VPN code is required".into(),
-            ));
+            return Err(AgentError::NoSecrets("A fresh VPN code is required".into()));
         };
+        eprintln!("GetSecrets: supplying the one-time VPN credential");
         let secrets = HashMap::from([("password", password.as_str())]);
         let value = OwnedValue::try_from(Value::from(secrets))
             .map_err(|_| AgentError::Failed("Could not send the VPN credential".into()))?;
@@ -184,13 +200,16 @@ fn activate_on_bus(
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(signal) if signal.header().path() == Some(&*active) => {
                 let (state, reason): (u32, u32) = signal.body().deserialize()?;
+                eprintln!("NetworkManager VPN StateChanged: state={state} reason={reason}");
                 match state {
                     // NM_ACTIVE_CONNECTION_STATE_ACTIVATED and DEACTIVATED.
                     2 => return Ok(()),
                     4 if needs_new_code.load(Ordering::Relaxed) => {
                         bail!(CredentialsRejected(NEW_CODE))
                     }
-                    4 if reason == 10 => bail!(CredentialsRejected(activation_failure(reason))),
+                    4 if matches!(reason, 9 | 10) => {
+                        bail!(CredentialsRejected(activation_failure(reason)))
+                    }
                     4 => bail!(activation_failure(reason)),
                     _ => {}
                 }
@@ -200,6 +219,18 @@ fn activate_on_bus(
             }
             _ => {}
         }
+    }
+}
+
+fn activation_failure(reason: u32) -> &'static str {
+    // NMActiveConnectionStateReason values from NetworkManager's public D-Bus API.
+    match reason {
+        3 | 14 => "The network connection was interrupted while signing in to the VPN.",
+        6 => "The VPN connection attempt timed out. Check that the VPN server is reachable.",
+        7 | 8 => "The NetworkManager OpenVPN service could not start.",
+        9 => "NetworkManager did not receive the VPN credentials.",
+        10 => "The VPN server rejected the credentials. Check the password and authenticator code.",
+        _ => "NetworkManager could not establish the VPN connection.",
     }
 }
 
@@ -251,20 +282,91 @@ mod tests {
         );
         assert!(matches!(
             request(profile.as_ref(), 1),
-            Err(AgentError::UserCanceled(_))
+            Err(AgentError::NoSecrets(_))
         ));
         assert!(needs_new_code.load(Ordering::Relaxed));
     }
-}
 
-fn activation_failure(reason: u32) -> &'static str {
-    // NMActiveConnectionStateReason values from NetworkManager's public D-Bus API.
-    match reason {
-        3 | 14 => "The network connection was interrupted while signing in to the VPN.",
-        6 => "The VPN connection attempt timed out. Check that the VPN server is reachable.",
-        7 | 8 => "The NetworkManager OpenVPN service could not start.",
-        9 => "NetworkManager did not receive the VPN credentials.",
-        10 => "The VPN server rejected the credentials. Check the password and authenticator code.",
-        _ => "NetworkManager could not establish the VPN connection.",
+    #[test]
+    fn rejects_other_senders_settings_and_non_interactive_requests() {
+        let manager = OwnedUniqueName::try_from(":1.42").unwrap();
+        let profile =
+            OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/6").unwrap();
+        let needs_new_code = Arc::new(AtomicBool::new(false));
+        let mut agent = Agent {
+            manager,
+            profile: profile.clone(),
+            password: Some(Zeroizing::new("test-only-credential".into())),
+            needs_new_code: Arc::clone(&needs_new_code),
+        };
+        let request_message = |sender: &str| {
+            zbus::Message::method_call("/org/freedesktop/NetworkManager/SecretAgent", "GetSecrets")
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .build(&())
+                .unwrap()
+        };
+        let nm_message = request_message(":1.42");
+        let other_message = request_message(":1.43");
+        assert!(matches!(
+            agent.get_secrets(
+                Settings::new(),
+                profile.as_ref(),
+                "vpn",
+                Vec::new(),
+                1,
+                other_message.header(),
+            ),
+            Err(AgentError::NoSecrets(_))
+        ));
+        assert!(matches!(
+            agent.get_secrets(
+                Settings::new(),
+                profile.as_ref(),
+                "802-11-wireless-security",
+                Vec::new(),
+                1,
+                nm_message.header(),
+            ),
+            Err(AgentError::NoSecrets(_))
+        ));
+        assert!(matches!(
+            agent.get_secrets(
+                Settings::new(),
+                profile.as_ref(),
+                "vpn",
+                Vec::new(),
+                0,
+                nm_message.header(),
+            ),
+            Err(AgentError::NoSecrets(_))
+        ));
+        assert!(matches!(
+            agent.get_secrets(
+                Settings::new(),
+                profile.as_ref(),
+                "vpn",
+                vec!["pin".into()],
+                1,
+                nm_message.header(),
+            ),
+            Err(AgentError::NoSecrets(_))
+        ));
+        assert!(agent.password.is_some());
+        assert!(!needs_new_code.load(Ordering::Relaxed));
+        assert!(
+            agent
+                .get_secrets(
+                    Settings::new(),
+                    profile.as_ref(),
+                    "vpn",
+                    Vec::new(),
+                    1,
+                    nm_message.header(),
+                )
+                .is_ok()
+        );
+        assert!(!needs_new_code.load(Ordering::Relaxed));
     }
 }
