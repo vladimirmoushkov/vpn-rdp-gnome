@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.11
+Version:        0.5.12
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,6 +53,9 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sat Dec 26 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.12-1
+- Preserve legacy OpenVPN cipher profiles on modern OpenVPN by appending data-ciphers and data-ciphers-fallback during profile staging.
+
 * Sat Dec 26 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.11-1
 - Add a VPN password field in Preferences and re-prompt after saved-password rejection.
 - Send persistent high-urgency failure notifications and log errors to the user journal.

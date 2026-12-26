@@ -1,3 +1,9 @@
+vpn-rdp-gnome (0.5.12~ubuntu26.10) stonking; urgency=medium
+
+  * Preserve legacy OpenVPN cipher profiles on modern OpenVPN by appending data-ciphers and data-ciphers-fallback during profile staging.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Sat, 26 Dec 2026 20:20:00 +0200
+
 vpn-rdp-gnome (0.5.11~ubuntu26.10) stonking; urgency=medium
 
   * Add a VPN password field in Preferences and re-prompt after saved-password rejection.
