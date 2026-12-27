@@ -11,7 +11,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const outerWidth = 18;
 const innerWidth = 9;
-const bindings = ['rdp-toggle-fullscreen', 'rdp-minimize'];
+// GNOME owns these bindings. Never register or remove them with our schema.
+const brightnessKeys = new Set(['screen-brightness-up', 'screen-brightness-down']);
 const effectKeys = new Set(['window-glow', 'fullscreen-glow', 'fullscreen-controls', 'controls-edge', 'controls-offset']);
 const altShiftOptions = new Set(['grp:alt_shift_toggle', 'grp:alt_shift_toggle_bidir',
     'grp:lalt_lshift_toggle', 'grp:ralt_rshift_toggle']);
@@ -65,12 +66,8 @@ export class WindowEffects {
         this._signals = [
             [global.display, global.display.connect('notify::focus-window', () => this._update())],
             [global.window_manager, global.window_manager.connect('map', () => this._pickWindow())],
-            // While the remote desktop has focus it receives GNOME's keyboard
-            // shortcuts (Alt+Tab, Alt+F4, Super combinations, …). Only this
-            // extension's own controls stay with GNOME.
             [global.window_manager, global.window_manager.connect('filter-keybinding', (_, binding) =>
-                this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
-                !bindings.includes(binding.get_name()))],
+                this._filterKeybinding(binding.get_name()))],
             [Main.overview, Main.overview.connect('showing', () => this._update())],
             [Main.overview, Main.overview.connect('hidden', () => this._update())],
             [settings, settings.connect('changed', (_, key) => { if (effectKeys.has(key)) this._update(); })],
@@ -209,9 +206,10 @@ export class WindowEffects {
     _update() {
         const window = this._window;
         const focused = global.display.focus_window;
-        const remoteFocused = this._isDesktopWindow(focused) && !focused.minimized && !Main.overview.visible;
+        const remoteFocused = focused === window && this._isDesktopWindow(focused) &&
+            !focused.minimized && !Main.overview.visible;
         this._setRemoteKeyboardFocus(remoteFocused);
-        this._setBindings(remoteFocused && focused === window);
+        this._setBindings(remoteFocused);
         if (!window || !this._glow || !this._controls) return;
 
         const fullscreen = window.is_fullscreen();
@@ -232,7 +230,7 @@ export class WindowEffects {
         this._glow.visible = showGlow;
         // Windowed sessions use the standard Mutter title-bar buttons; the
         // floating controls only complement the borderless full-screen view.
-        this._controls.visible = focused && fullscreen && this._settings.get_boolean('fullscreen-controls');
+        this._controls.visible = remoteFocused && fullscreen && this._settings.get_boolean('fullscreen-controls');
         if (this._controls.visible) this._positionControls(x, y, frame);
         else this._endDrag();
     }
@@ -335,13 +333,22 @@ export class WindowEffects {
             this._workspaceToReturnTo()?.activate(global.get_current_time());
     }
 
+    // True suppresses Mutter's shortcut action so the focused client gets the key.
+    _filterKeybinding(name) {
+        return this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
+            !this._bindings.has(name) && !brightnessKeys.has(name);
+    }
+
     _setBindings(focused) {
         if (focused && this._bindings.size === 0) {
-            const actions = [() => this._toggleFullscreen(), () => this._minimize()];
-            bindings.forEach((name, index) => {
+            const actions = {
+                'rdp-toggle-fullscreen': () => this._toggleFullscreen(),
+                'rdp-minimize': () => this._minimize(),
+            };
+            for (const [name, action] of Object.entries(actions)) {
                 if (Main.wm.addKeybinding(name, this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-                    Shell.ActionMode.NORMAL, actions[index])) this._bindings.add(name);
-            });
+                    Shell.ActionMode.NORMAL, action)) this._bindings.add(name);
+            }
         } else if (!focused) {
             for (const name of this._bindings) Main.wm.removeKeybinding(name);
             this._bindings.clear();

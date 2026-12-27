@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.8.0-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.9.0-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.8.0
+  --source-ref refs/tags/v0.9.0
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.8.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.9.0-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.8.0-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.9.0-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.8.0.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.9.0.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -66,7 +66,7 @@ New profiles start with sharing off. Duplicate profiles retain audio playback pr
 
 **Home** and the top-bar menu show the VPN duration and desktop state separately. With the Shell extension enabled, **Show desktop** brings the existing window forward, including from another workspace, without signing in again. The menu also lets you toggle full screen. **Disconnect RDP** keeps the VPN connected. **Disconnect VPN** asks for confirmation if it would also close the desktop or interrupt its sign-in.
 
-### Desktop preview (0.9.0 development)
+### Desktop preview
 
 After Windows sign-in, open the top-bar menu and turn on **Desktop preview**. Select the live preview to bring the existing window forward. You can also change this under **Remote Desktop → Window effects → Preview desktop in the top bar**. The choice takes effect immediately and starts off for each profile, including duplicates.
 
@@ -100,7 +100,7 @@ FreeRDP validates the configured hostname and reuses certificates saved for that
 
 For Entra connections, turn on **Reuse Microsoft sign-in** under **Remote Desktop**. The app asks Microsoft silently first, using its HTTPS callback for embedded desktop browsers. If Microsoft accepts the saved session, the next window you see is the Windows desktop. If Microsoft asks you to sign in, approve access, or complete MFA, the private sign-in window appears. **Open in Browser** starts sign-in in your normal browser if your organization requires it. The private WebKitGTK 6.0 session survives a restart of the VPN and Remote Desktop service and keeps its profile under `$XDG_DATA_HOME/vpn-rdp-gnome/entra` (usually `~/.local/share/vpn-rdp-gnome/entra`). Your normal browser has its own sign-in session.
 
-The first desktop connection opens full screen. FreeRDP uses the last display mode on later connections and requests that display size during sign-in. Windowed mode uses GNOME's title bar. With the top-bar extension enabled, full screen moves the desktop to its own GNOME workspace and adds controls to minimize the window or exit full screen. Exiting full screen restores the window and its previous workspace. Drag the full-screen controls by the grip to dock the strip flush to the top, left, or right edge. **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+N** minimizes the window. SDL3 follows GNOME's natural scrolling preference.
+The first desktop connection opens full screen. FreeRDP uses the last display mode on later connections and requests that display size during sign-in. Windowed mode uses GNOME's title bar. With the top-bar extension enabled, full screen moves the desktop to its own GNOME workspace and adds controls to minimize the window or exit full screen. Exiting full screen restores the window and its previous workspace. Drag the full-screen controls by the grip to dock the strip flush to the top, left, or right edge. **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+M** minimizes the window. Display brightness up and down stay with GNOME. Other GNOME shortcuts, including **Alt+Tab** and **Ctrl+Shift+N**, pass through to the focused RDP window. SDL3 follows GNOME's natural scrolling preference.
 
 With the RDP window focused, **Left Alt+Shift** switches input languages if the shortcut is enabled in Windows, and **Alt+F4** goes to Windows. Typing follows the selected Windows keyboard layout. The launcher disables FreeRDP's built-in Right Shift shortcuts by default. An explicit, nonempty `SDL_KeyModMask` in your FreeRDP preferences still applies.
 

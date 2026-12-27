@@ -810,7 +810,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     toggle(appearance, settings, 'window-glow', 'Glow around windowed Remote Desktop');
     toggle(appearance, settings, 'fullscreen-glow', 'Glow inside the full-screen edges');
     toggle(appearance, settings, 'fullscreen-controls', 'Show full-screen controls',
-        'Drag the handle to move the controls along the top, left, or right edge.');
+        'Drag the handle to move the controls. Ctrl+Shift+F toggles full screen. Ctrl+Shift+M minimizes the desktop.');
     const edges = ['top', 'left', 'right'];
     const edge = choice(appearance, 'Full-screen controls edge', ['Top', 'Left', 'Right'],
         edges.indexOf(settings.get_string('controls-edge')));

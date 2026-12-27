@@ -56,6 +56,7 @@ desktop-file-validate packaging/*.desktop
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.9.0-1
 - Add an optional per-profile preview in the top-bar menu after Windows sign-in.
 - Restore the existing window when the preview is selected.
+- Keep display brightness local and minimize with Ctrl+Shift+M.
 
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.8.0-1
 - Add per-profile clipboard, folder, audio, video, printer and authentication device settings.

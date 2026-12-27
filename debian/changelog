@@ -1,8 +1,10 @@
-vpn-rdp-gnome (0.9.0~ubuntu26.10) UNRELEASED; urgency=medium
+vpn-rdp-gnome (0.9.0~ubuntu26.10) stonking; urgency=medium
 
   * Add an optional live preview of the signed-in desktop to the top-bar
     menu. Select the preview to restore the existing window.
   * Keep preview choices separate for each profile and off for copies.
+  * Keep display brightness local, minimize with Ctrl+Shift+M and hide
+    floating controls when the remote window loses focus.
 
  -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Sun, 27 Dec 2026 21:00:00 +0200
 

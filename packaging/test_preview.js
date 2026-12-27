@@ -42,7 +42,14 @@ export default class TestPreview extends Extension {
         const win = actor.get_meta_window();
         assert(win.get_title() === 'Test desktop', 'Unexpected window');
         Main.overview.hide();
-        await pause(700);
+        const effects = this._effects;
+        await until(() => effects._filterKeybinding('switch-applications'), 'Alt+Tab stayed local');
+        assert(effects._bindings.size === 2, 'Expected exactly two extension shortcuts');
+        for (const name of ['rdp-toggle-fullscreen', 'rdp-minimize', 'screen-brightness-up', 'screen-brightness-down'])
+            assert(!effects._filterKeybinding(name), name + ' should stay local');
+        assert(this._settings.get_strv('rdp-toggle-fullscreen').join() === '<Ctrl><Shift>f' &&
+            this._settings.get_strv('rdp-minimize').join() === '<Ctrl><Shift>m', 'Wrong shortcut defaults');
+        await pause(300);
         menu.open({animate: false});
         await pause(300);
         assert(!preview._clone && preview._toggle.visible, 'Preview must start off');
@@ -82,6 +89,8 @@ export default class TestPreview extends Extension {
         menu.close({animate: false});
         win.minimize();
         await pause(600);
+        assert(!effects._filterKeybinding('switch-applications') && !effects._bindings.size,
+            'Minimized window still intercepts shortcuts');
         menu.open({animate: false});
         await until(() => preview._clone?.mapped, 'No minimized preview');
         preview._item.activate(null);

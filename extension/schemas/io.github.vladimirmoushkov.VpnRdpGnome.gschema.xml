@@ -45,6 +45,6 @@
     <key name="controls-edge" type="s"><default>'top'</default><choices><choice value="top"/><choice value="left"/><choice value="right"/></choices></key>
     <key name="controls-offset" type="d"><default>0.5</default><range min="0.0" max="1.0"/></key>
     <key name="rdp-toggle-fullscreen" type="as"><default>['&lt;Ctrl&gt;&lt;Shift&gt;f']</default></key>
-    <key name="rdp-minimize" type="as"><default>['&lt;Ctrl&gt;&lt;Shift&gt;n']</default></key>
+    <key name="rdp-minimize" type="as"><default>['&lt;Ctrl&gt;&lt;Shift&gt;m']</default></key>
   </schema>
 </schemalist>
