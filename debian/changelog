@@ -1,4 +1,4 @@
-vpn-rdp-gnome (0.7.0~ubuntu26.10) UNRELEASED; urgency=medium
+vpn-rdp-gnome (0.7.0~ubuntu26.10) stonking; urgency=medium
 
   * Manage named connections from Home and switch from the top bar.
   * Add local setup checks and a privacy-preserving clipboard report.
