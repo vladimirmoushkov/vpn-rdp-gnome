@@ -1,7 +1,6 @@
 import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -75,6 +74,8 @@ export class WindowEffects {
     }
 
     setPid(pid) {
+        // Changes to the profile's monitor choice apply to the next session.
+        if (pid !== this._pid) this._multimon = pid > 0 && this._settings.get_boolean('multimon');
         this._pid = pid;
         this._pickWindow();
     }
@@ -138,8 +139,6 @@ export class WindowEffects {
         actor.add_child(this._controls);
         this._windowSignals = ['position-changed', 'size-changed', 'notify::minimized', 'notify::resizeable']
             .map(signal => selected.connect(signal, () => this._update()));
-        for (const axis of ['horizontally', 'vertically'])
-            this._windowSignals.push(selected.connect(`notify::maximized-${axis}`, () => this._maximizeToFullscreen()));
         this._windowSignals.push(selected.connect('notify::fullscreen', () => this._fullscreenChanged()));
         this._windowSignals.push(selected.connect('unmanaged', () => {
             if (this._desktopWorkspace === global.display.get_workspace_manager().get_active_workspace())
@@ -151,25 +150,9 @@ export class WindowEffects {
         this._update();
     }
 
-    _maximizeToFullscreen() {
-        const window = this._window;
-        if (!window || this._pendingFullscreen || window.is_fullscreen() || !window.is_maximized()) return;
-        // Let Mutter complete the maximize before requesting another window state.
-        this._pendingFullscreen = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            this._pendingFullscreen = 0;
-            if (window.is_maximized() && !window.is_fullscreen()) {
-                window.unmaximize();
-                window.make_fullscreen();
-            }
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
     _fullscreenChanged() {
         const window = this._window;
         const fullscreen = window.is_fullscreen();
-        if (!window.minimized)
-            this._settings.set_boolean('fullscreen', fullscreen);
         const manager = global.display.get_workspace_manager();
         const time = global.get_current_time();
         if (fullscreen && !this._desktopWorkspace) {
@@ -203,11 +186,18 @@ export class WindowEffects {
         return index > 0 ? manager.get_workspace_by_index(index - 1) : null;
     }
 
+    _focusedDesktop() {
+        // SDL creates a separate normal window per monitor. The panel tracks
+        // the largest one, but shortcuts must follow focus across them.
+        const focused = global.display.focus_window;
+        if (!this._multimon && focused !== this._window) return null;
+        return this._isDesktopWindow(focused) && !focused.minimized && !Main.overview.visible ? focused : null;
+    }
+
     _update() {
         const window = this._window;
-        const focused = global.display.focus_window;
-        const remoteFocused = focused === window && this._isDesktopWindow(focused) &&
-            !focused.minimized && !Main.overview.visible;
+        const focused = this._focusedDesktop();
+        const remoteFocused = Boolean(focused);
         this._setRemoteKeyboardFocus(remoteFocused);
         this._setBindings(remoteFocused);
         if (!window || !this._glow || !this._controls) return;
@@ -230,7 +220,7 @@ export class WindowEffects {
         this._glow.visible = showGlow;
         // Windowed sessions use the standard Mutter title-bar buttons; the
         // floating controls only complement the borderless full-screen view.
-        this._controls.visible = remoteFocused && fullscreen && this._settings.get_boolean('fullscreen-controls');
+        this._controls.visible = focused === window && fullscreen && this._settings.get_boolean('fullscreen-controls');
         if (this._controls.visible) this._positionControls(x, y, frame);
         else this._endDrag();
     }
@@ -317,19 +307,26 @@ export class WindowEffects {
     }
 
     _toggleFullscreen() {
-        if (!this._window || global.display.focus_window !== this._window) return;
-        this._changeFullscreen(this._window);
+        const window = this._focusedDesktop();
+        if (window) this._changeFullscreen(window);
     }
 
     _changeFullscreen(window) {
-        if (window.is_fullscreen()) window.unmake_fullscreen();
+        // SDL can change state during setup and teardown. Only remember
+        // explicit actions from our shortcut, menu or full-screen controls.
+        const enter = !window.is_fullscreen();
+        if (!enter) window.unmake_fullscreen();
         else window.make_fullscreen();
+        if (window.is_fullscreen() === enter && !this._multimon)
+            this._settings.set_boolean('fullscreen', enter);
     }
 
     _minimize() {
-        if (!this._window) return;
-        this._window.minimize();
-        if (this._desktopWorkspace === global.display.get_workspace_manager().get_active_workspace())
+        const window = this._focusedDesktop();
+        if (!window) return;
+        window.minimize();
+        if (window === this._window &&
+            this._desktopWorkspace === global.display.get_workspace_manager().get_active_workspace())
             this._workspaceToReturnTo()?.activate(global.get_current_time());
     }
 
@@ -366,10 +363,6 @@ export class WindowEffects {
         this._endDrag();
         this._setBindings(false);
         this._setRemoteKeyboardFocus(false);
-        if (this._pendingFullscreen) {
-            GLib.source_remove(this._pendingFullscreen);
-            this._pendingFullscreen = 0;
-        }
         for (const id of this._windowSignals) this._window.disconnect(id);
         this._windowSignals = [];
         this._window = null;

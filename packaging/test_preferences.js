@@ -34,7 +34,7 @@ const {default: Adw} = await import('gi://Adw?version=1');
 const {default: Gtk} = await import('gi://Gtk?version=4.0');
 const {buildPreferences} = await import('../extension/preferences.js');
 
-const {configFrom, exportDesktopControl, sessionView} = await import('../extension/connection.js');
+const {configFrom, exportDesktopControl, sessionView, windowSize} = await import('../extension/connection.js');
 const {changeProfile, profileNames} = await import('../extension/profiles.js');
 const {checkResults} = await import('../extension/diagnostics.js');
 const name = 'io.github.vladimirmoushkov.VpnRdpGnome';
@@ -105,7 +105,7 @@ if [ "$1" = folder-check ]; then
     exit $?
 fi
 if [ "$1" = doctor ]; then
-    echo '{"version":"0.9.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"smartCards":true,"printing":true,"entra":false,"debug":"never-print"}'
+    echo '{"version":"0.10.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"smartCards":true,"printing":true,"entra":false,"debug":"never-print"}'
     exit 0
 fi
 case "$2" in
@@ -144,6 +144,9 @@ esac
     assert(button(window, 'Connect VPN + RDP')?.sensitive, 'Missing combined action');
     const preview = row('Preview desktop in the top bar');
     assert(!preview.active, 'Desktop preview must be opt-in');
+    const size = row('Window size (%)');
+    assert(!size.sensitive && size.value === 85, 'Unexpected full-screen window size controls');
+    assert(windowSize(settings, {width: 1920, height: 1080}).join() === '1632,918', 'Wrong desktop size');
     const profiles = row('Connection profile');
     const cancel = new Gio.Cancellable();
     assert(profiles.selected_item.string === 'Default', 'Existing settings lost on upgrade');
@@ -191,6 +194,13 @@ esac
     settings.set_string('host', 'lab.invalid');
     external.set_boolean('desktop-preview', true);
     assert(preview.active, 'Preview switch did not follow the panel');
+    row('Open in full screen').active = false;
+    assert(size.sensitive, 'Window size unavailable');
+    size.value = 90;
+    assert(windowSize(settings, {width: 1280, height: 720}).join() === '1152,630', 'Missing title bar space');
+    row('Use multiple monitors').active = true;
+    assert(!size.sensitive, 'Window size enabled in multimon mode');
+    row('Use multiple monitors').active = false;
     assert(!files.visible && clipboard.selected === 0, 'Clipboard enabled on a blank profile');
     clipboard.selected = 2;
     assert(sharing().clipboardDirection === 'local' && !files.active, 'Wrong clipboard defaults');
@@ -225,6 +235,7 @@ esac
     assert(sharing().smartCards && !sharing().securityKeys && sharing().clipboardFiles, 'Sharing settings lost');
     await change('duplicate', 'Copy');
     assert(!preview.active && !settings.get_boolean('desktop-preview'), 'Copy inherited desktop preview');
+    assert(size.value === 90 && size.sensitive, 'Copy lost window size');
     assert(!sharing().clipboard && !sharing().smartCards && !sharing().camera && !sharing().printers &&
         !sharing().microphone && !sharing().sharedFolder, 'Copy inherited sharing permissions');
     assert(settings.get_string('host') === 'lab.invalid', 'Copy missing target');
@@ -236,6 +247,7 @@ esac
     profiles.selected = 1;
     await waitFor(() => settings.get_string('connection-name') === 'Lab' && profiles.sensitive, 'Profile selector failed');
     assert(preview.active, 'Profile switch lost desktop preview');
+    assert(size.value === 90 && size.sensitive, 'Profile switch lost window size');
     assert(files.active && clipboard.selected === 2 && authDevices.selected === 2 &&
         row('Share cameras').active && row('Share printers').active && row('Share microphone').active &&
         row('Shared folder').subtitle === directory, 'Profile switch did not restore devices');
@@ -252,6 +264,7 @@ esac
     await change('remove');
     await rejected('remove');
     assert(!preview.active, 'Default inherited desktop preview');
+    assert(size.value === 85 && !size.sensitive, 'Default inherited window size');
     assert(external.get_string('profile') === profile && profiles.selected_item.string === 'Default',
         'Original OpenVPN file not restored');
     await change('rename', 'Private label');
@@ -264,7 +277,7 @@ esac
     await waitFor(() => !window.visible_dialog, 'Report did not close');
     const report = await new Promise(resolve => window.get_clipboard().read_text_async(null,
         (clipboard, result) => resolve(clipboard.read_text_finish(result))));
-    assert(report.startsWith('VPN Remote Desktop 0.9.0') && report.includes('OK · FreeRDP'), 'Missing check results');
+    assert(report.startsWith('VPN Remote Desktop 0.10.0') && report.includes('OK · FreeRDP'), 'Missing check results');
     for (const secret of ['never-print', 'first.example.invalid', 'user@example.invalid', profile, 'Private label'])
         assert(!report.includes(secret), 'Private data in report');
     const unavailable = checkResults({...configFrom(settings), printers: true, sharedFolder: directory},
@@ -286,6 +299,9 @@ esac
     await rejected('add', 'Busy');
     assert(row('Split-tunnel VPN').subtitle.includes('1 h 5 min'), 'Incorrect VPN duration');
     const connect = button(window, 'Connect RDP');
+    external.set_boolean('fullscreen', false);
+    external.set_uint('window-percent', 75);
+    assert(size.value === 75 && size.sensitive, 'Window size did not update');
     external.set_uint('port', 3399);
     external.set_string('auth', 'entra');
     assert(row('RDP port').value === 3399, 'Stale RDP port');
@@ -308,6 +324,10 @@ esac
     await waitFor(() => connect.sensitive, 'Saving the address did not restore Connect RDP');
     connect.emit('clicked');
     await waitFor(() => launches.length > 0, 'No RDP request received');
+    const monitor = window.get_display().get_monitors().get_item(0);
+    assert(!launches[0].openFullscreen && launches[0].windowScale === monitor.get_scale() &&
+        launches[0].windowSize.join() === windowSize(settings, monitor.get_geometry()).join(),
+        'Connect RDP did not use the current display');
     assert(launches.length === 1 && launches[0].host === 'second.example.invalid' &&
         launches[0].port === 3399 && launches[0].auth === 'entra' && launches[0].connectionName === 'Private label', 'Incorrect RDP target or settings');
 

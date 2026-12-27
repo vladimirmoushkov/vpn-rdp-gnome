@@ -1,7 +1,10 @@
 // Installed over the extension entry point only in the isolated test Shell.
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import Extension from './installed.js';
+import {desktopConfigFrom} from './connection.js';
 
 if (GLib.getenv('VPN_RDP_PREVIEW_TEST') !== '1' || GLib.getenv('GSETTINGS_BACKEND') !== 'keyfile' ||
     GLib.getenv('WAYLAND_DISPLAY') !== 'test-vpn')
@@ -34,6 +37,17 @@ export default class TestPreview extends Extension {
     }
 
     async _test() {
+        assert(global.backend.is_headless(), 'Virtual keys require a headless Shell');
+        // Launch from the isolated compositor so the client gets its private
+        // XWayland display and never inherits the real desktop's DISPLAY.
+        const backend = GLib.getenv('VPN_RDP_TEST_BACKEND');
+        const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.NONE});
+        launcher.setenv('GDK_BACKEND', backend, true);
+        if (backend === 'x11') {
+            assert(GLib.getenv('DISPLAY'), 'Missing test XWayland');
+            launcher.setenv('GTK_CSD', '0', true);
+        }
+        const child = launcher.spawnv(['gjs', '-m', this.path + '/preview-window.js']);
         const menu = this._indicator.menu;
         const preview = this._preview;
         await until(() => this._effects.desktopActor && this._state.rdp === 'signed-in',
@@ -49,7 +63,10 @@ export default class TestPreview extends Extension {
             assert(!effects._filterKeybinding(name), name + ' should stay local');
         assert(this._settings.get_strv('rdp-toggle-fullscreen').join() === '<Ctrl><Shift>f' &&
             this._settings.get_strv('rdp-minimize').join() === '<Ctrl><Shift>m', 'Wrong shortcut defaults');
-        await pause(300);
+        const config = desktopConfigFrom(this._settings);
+        assert(config.windowScale === 1 && config.windowSize.join() === '1088,680',
+            'Panel did not size the desktop for the virtual monitor');
+        await this._testShortcuts(win);
         menu.open({animate: false});
         await pause(300);
         assert(!preview._clone && preview._toggle.visible, 'Preview must start off');
@@ -100,5 +117,54 @@ export default class TestPreview extends Extension {
         await until(() => preview._clone?.mapped, 'No preview after restoring');
         win.delete(global.display.get_current_time_roundtrip());
         await until(() => !preview._clone && !this._effects.desktopActor, 'Closed window retained');
+        await new Promise((resolve, reject) => child.wait_check_async(null, (process, result) => {
+            try {
+                resolve(process.wait_check_finish(result));
+            } catch (error) {
+                reject(error);
+            }
+        }));
+    }
+
+    async _testShortcuts(win) {
+        const seat = global.stage.context.get_backend().get_default_seat();
+        const keyboard = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        // Linux input event codes for the isolated virtual keyboard.
+        const ctrl = 29, shift = 42, alt = 56, tab = 15, f4 = 62, f = 33, m = 50, n = 49;
+        const chord = async (...keys) => {
+            assert(global.display.focus_window === win, 'Synthetic window lost focus');
+            for (const key of keys)
+                keyboard.notify_key(GLib.get_monotonic_time(), key, Clutter.KeyState.PRESSED);
+            for (const key of keys.reverse())
+                keyboard.notify_key(GLib.get_monotonic_time(), key, Clutter.KeyState.RELEASED);
+            await pause(450);
+        };
+        await until(() => !Main.overview.visible && global.display.focus_window === win, 'Not focused');
+        await pause(800);
+        await chord(ctrl, shift, n);
+        await chord(alt, tab);
+        await chord(alt, f4);
+        this._settings.set_boolean('fullscreen', false);
+        await chord(ctrl, shift, f);
+        assert(win.is_fullscreen() && this._settings.get_boolean('fullscreen'), 'Full screen not saved');
+        await chord(ctrl, shift, f);
+        assert(!win.is_fullscreen() && !this._settings.get_boolean('fullscreen'), 'Windowed mode not saved');
+        await chord(ctrl, shift, m);
+        assert(win.minimized, 'Ctrl+Shift+M did not minimize');
+        this._effects.showDesktop();
+        await until(() => !win.minimized && global.display.focus_window === win, 'Restore failed');
+        const workspace = win.get_workspace();
+        win.maximize();
+        await pause(600);
+        assert(win.is_maximized() && !win.is_fullscreen() && win.get_workspace() === workspace &&
+            !this._settings.get_boolean('fullscreen'), 'Maximize forced a full-screen session');
+        win.unmaximize();
+        await pause(450);
+        win.make_fullscreen();
+        await pause(500);
+        assert(win.is_fullscreen() && !this._settings.get_boolean('fullscreen'),
+            'Client-initiated full screen changed saved preferences');
+        win.unmake_fullscreen();
+        await pause(500);
     }
 }

@@ -44,7 +44,7 @@ const keys = [
     'profile', 'routes', 'vpn-subnet', 'vpn-user', 'use-keyring', 'totp-mode',
     'start-with-session', 'recover-vpn', 'resume-vpn',
     'host', 'desktop-ip', 'address-saved', 'port', 'rdp-user', 'auth',
-    'reuse-entra-session', 'review-certificate', 'fullscreen', 'multimon',
+    'reuse-entra-session', 'review-certificate', 'fullscreen', 'multimon', 'window-percent',
     'audio-mode', ...optInKeys,
 ];
 

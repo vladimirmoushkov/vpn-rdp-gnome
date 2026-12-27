@@ -100,7 +100,15 @@ FreeRDP validates the configured hostname and reuses certificates saved for that
 
 For Entra connections, turn on **Reuse Microsoft sign-in** under **Remote Desktop**. The app asks Microsoft silently first, using its HTTPS callback for embedded desktop browsers. If Microsoft accepts the saved session, the next window you see is the Windows desktop. If Microsoft asks you to sign in, approve access, or complete MFA, the private sign-in window appears. **Open in Browser** starts sign-in in your normal browser if your organization requires it. The private WebKitGTK 6.0 session survives a restart of the VPN and Remote Desktop service and keeps its profile under `$XDG_DATA_HOME/vpn-rdp-gnome/entra` (usually `~/.local/share/vpn-rdp-gnome/entra`). Your normal browser has its own sign-in session.
 
-The first desktop connection opens full screen. FreeRDP uses the last display mode on later connections and requests that display size during sign-in. Windowed mode uses GNOME's title bar. With the top-bar extension enabled, full screen moves the desktop to its own GNOME workspace and adds controls to minimize the window or exit full screen. Exiting full screen restores the window and its previous workspace. Drag the full-screen controls by the grip to dock the strip flush to the top, left, or right edge. **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+M** minimizes the window. Display brightness up and down stay with GNOME. Other GNOME shortcuts, including **Alt+Tab** and **Ctrl+Shift+N**, pass through to the focused RDP window. SDL3 follows GNOME's natural scrolling preference.
+### Desktop window and keyboard
+
+The first connection opens full screen. With the extension enabled, full screen moves the desktop to its own GNOME workspace. Drag the controls by the grip to dock them along the top, left or right edge. Exiting full screen restores the previous workspace.
+
+In the **0.10.0 development version**, turn off **Remote Desktop → Display → Open in full screen** to set **Window size (%)** for the selected profile. Choose 50–90% of the screen width and height. The default is 85%, with room for the panel and title bar. Changes apply on the next RDP connection. Multiple-monitor mode manages its own size. Home uses the primary display reported by the extension, falling back to the first GTK display if the extension is unavailable.
+
+In 0.10.0, **Maximize** fills the available workspace. Use **Ctrl+Shift+F**, the top-bar menu or the floating controls to change the saved full-screen preference. FreeRDP may briefly disable resizing while Windows negotiates display support. GNOME can hide the native maximize button during that time.
+
+With the extension enabled, **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+M** minimizes the desktop. Display brightness up and down stay with GNOME. Other GNOME shortcuts, including **Alt+Tab** and **Ctrl+Shift+N**, pass through to the focused RDP window. SDL3 follows GNOME's natural scrolling preference.
 
 With the RDP window focused, **Left Alt+Shift** switches input languages if the shortcut is enabled in Windows, and **Alt+F4** goes to Windows. Typing follows the selected Windows keyboard layout. The launcher disables FreeRDP's built-in Right Shift shortcuts by default. An explicit, nonempty `SDL_KeyModMask` in your FreeRDP preferences still applies.
 
@@ -135,4 +143,4 @@ The release workflow uses `bash packaging/build-release.sh arch /path/to/output`
 
 The `vpn-check` CLI subcommand can test a temporary connection and launch FreeRDP without the GNOME panel. Run `vpn-rdp-gnome vpn-check --help` for the options. If testing from a sandbox, set `VPN_RDP_RUNTIME_DIR` to a private directory visible to both the program and NetworkManager. In a regular graphical session it uses `$XDG_RUNTIME_DIR`.
 
-On GNOME Shell 51, run `bash packaging/test_preview.sh` to test the top-bar preview with a synthetic window, private session bus and virtual monitor.
+On GNOME Shell 51, run `bash packaging/test_preview.sh` for Wayland and `bash packaging/test_preview.sh x11` for XWayland. Both check preview, shortcuts and window behavior with a synthetic GTK client and virtual keyboard in a private headless session.

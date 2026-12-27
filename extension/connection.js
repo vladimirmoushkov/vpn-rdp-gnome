@@ -10,9 +10,9 @@ export function request(method, cancellable, config) {
     return call(name, method, parameters, cancellable);
 }
 
-function call(destination, method, parameters, cancellable) {
+function call(destination, method, parameters, cancellable, timeout = 5000) {
     return new Promise((resolve, reject) => Gio.DBus.session.call(destination, path, destination, method, parameters,
-        null, Gio.DBusCallFlags.NONE, 5000, cancellable, (bus, result) => {
+        null, Gio.DBusCallFlags.NONE, timeout, cancellable, (bus, result) => {
             try {
                 resolve(bus.call_finish(result).deepUnpack());
             } catch (error) {
@@ -22,15 +22,37 @@ function call(destination, method, parameters, cancellable) {
         }));
 }
 
-function primaryMonitorScale() {
-    // Fractional scaling makes XWayland windows render at native pixels.
-    // The service multiplies its windowed /size by this to look right.
-    try {
-        if (typeof global === 'undefined' || !global.display) return undefined;
-        return global.display.get_monitor_scale(global.display.get_primary_monitor());
-    } catch {
-        return undefined;
+// Use logical units here. The service applies the scale once for XWayland.
+// Leave space for the GNOME panel and window decorations on small screens.
+export function windowSize(settings, {width, height}) {
+    const fraction = settings.get_uint('window-percent') / 100;
+    const availableHeight = Math.max(1, height - 90);
+    return [Math.round(width * fraction), Math.round(Math.min(height * fraction, availableHeight))];
+}
+
+function shellMonitor() {
+    if (typeof global === 'undefined' || !global.display) return null;
+    const primary = global.display.get_primary_monitor();
+    if (primary < 0) return null;
+    const {width, height} = global.display.get_monitor_geometry(primary);
+    return {width, height, scale: global.display.get_monitor_scale(primary)};
+}
+
+// GTK's monitor list need not put the primary display first. Prefer the
+// panel's measurement, with a GTK fallback for standalone use and upgrades.
+export async function desktopMonitor(display, shellAvailable, cancel) {
+    if (shellAvailable) {
+        try {
+            const [width, height, scale] = await call(shellName, 'GetPrimaryMonitor', null, cancel, 500);
+            if (width > 0 && height > 0 && scale > 0) return {width, height, scale};
+        } catch (error) {
+            if (cancel?.is_cancelled()) throw error;
+        }
     }
+    const monitor = display.get_monitors().get_item(0);
+    if (!monitor) return null;
+    const {width, height} = monitor.get_geometry();
+    return {width, height, scale: monitor.get_scale()};
 }
 
 // The original switches included clipboard files and both authentication devices.
@@ -70,11 +92,12 @@ export function sharingSummary(config) {
     return shared.join(', ');
 }
 
-export function desktopConfigFrom(settings) {
+export function desktopConfigFrom(settings, monitor = shellMonitor()) {
     const {host, ip} = desktopAddress(settings);
     return {
         connectionName: settings.get_string('connection-name'),
-        windowScale: primaryMonitorScale(),
+        windowScale: monitor?.scale,
+        windowSize: monitor ? windowSize(settings, monitor) : undefined,
         host,
         desktopIp: ip || null,
         port: settings.get_uint('port'),
@@ -88,9 +111,9 @@ export function desktopConfigFrom(settings) {
     };
 }
 
-export function configFrom(settings) {
+export function configFrom(settings, monitor = shellMonitor()) {
     return {
-        ...desktopConfigFrom(settings),
+        ...desktopConfigFrom(settings, monitor),
         profile: settings.get_string('profile'),
         vpnSubnet: settings.get_string('vpn-subnet'),
         vpnUser: settings.get_string('vpn-user').trim(),
@@ -155,7 +178,16 @@ export function exportDesktopControl(show) {
     const object = Gio.DBusExportedObject.wrapJSObject(`
         <node><interface name="${shellName}">
             <method name="ShowDesktop"><arg type="b" direction="out"/></method>
-        </interface></node>`, {ShowDesktop: show});
+            <method name="GetPrimaryMonitor">
+                <arg type="u" direction="out"/><arg type="u" direction="out"/><arg type="d" direction="out"/>
+            </method>
+        </interface></node>`, {
+        ShowDesktop: show,
+        GetPrimaryMonitor() {
+            const monitor = shellMonitor();
+            return monitor ? [monitor.width, monitor.height, monitor.scale] : [0, 0, 0];
+        },
+    });
     object.export(Gio.DBus.session, path);
     const owner = Gio.bus_own_name_on_connection(Gio.DBus.session, shellName,
         Gio.BusNameOwnerFlags.NONE, null, null);

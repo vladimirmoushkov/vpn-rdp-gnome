@@ -6,7 +6,7 @@ import Pango from 'gi://Pango';
 import {addSharingPage} from './sharing-page.js';
 import {showChecks} from './diagnostics.js';
 import {changeProfile, draftGuard, profileNameIssue, profileNames} from './profiles.js';
-import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, request,
+import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, desktopMonitor, request,
     sessionView, sharingSummary, shellName, showDesktop, watchSession} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
@@ -500,7 +500,13 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
         try {
             if (method === 'ShowDesktop') return await showDesktop(cancel);
             if (['Connect', 'ConnectAndOpenDesktop', 'OpenDesktopWithSettings'].includes(method)) {
-                params = method === 'OpenDesktopWithSettings' ? desktopConfigFrom(settings) : configFrom(settings);
+                const profile = settings.get_string('connection-name');
+                const monitor = await desktopMonitor(window.get_display(), shellAvailable, cancel);
+                if (cancel.is_cancelled()) return;
+                if (profile !== settings.get_string('connection-name'))
+                    throw new Error('The selected profile changed. Choose Connect again.');
+                params = method === 'OpenDesktopWithSettings' ?
+                    desktopConfigFrom(settings, monitor) : configFrom(settings, monitor);
                 const issue = launchIssue(method, params);
                 if (issue) throw new Error(issue);
             }
@@ -799,9 +805,22 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
 
     const controls = new Adw.PreferencesGroup({title: 'Display'});
     desktop.add(controls);
-    toggle(controls, settings, 'fullscreen', 'Open in full screen',
-        'Starts in full screen until you switch to windowed mode. GNOME remembers your last choice.');
-    toggle(controls, settings, 'multimon', 'Use multiple monitors');
+    const fullscreen = toggle(controls, settings, 'fullscreen', 'Open in full screen',
+        'Ctrl+Shift+F switches modes and remembers your choice. Maximize keeps the desktop windowed.');
+    const multimon = toggle(controls, settings, 'multimon', 'Use multiple monitors',
+        'Use all monitors in full screen. Your single-monitor settings are kept.');
+    const size = Adw.SpinRow.new_with_range(50, 90, 5);
+    size.title = 'Window size (%)';
+    size.subtitle = 'Percentage of the screen to use the next time you connect in windowed mode.';
+    settings.bind('window-percent', size, 'value', Gio.SettingsBindFlags.DEFAULT);
+    controls.add(size);
+    function updateDisplay() {
+        fullscreen.sensitive = !multimon.active;
+        size.sensitive = !multimon.active && !fullscreen.active;
+    }
+    fullscreen.connect('notify::active', updateDisplay);
+    multimon.connect('notify::active', updateDisplay);
+    updateDisplay();
     addSharingPage(window, settings, path => runHelper([binary, 'folder-check', '--', path]));
     const appearance = new Adw.PreferencesGroup({title: 'Window effects'});
     desktop.add(appearance);

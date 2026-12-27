@@ -88,6 +88,9 @@ struct DesktopSettings {
     /// native pixels, so the windowed default scales with the desktop.
     #[serde(default)]
     window_scale: Option<f64>,
+    /// Logical window dimensions measured at launch. Older clients only send scale.
+    #[serde(default)]
+    window_size: Option<[u32; 2]>,
 }
 
 fn enabled_by_default() -> bool {
@@ -114,6 +117,21 @@ impl Settings {
 }
 
 impl DesktopSettings {
+    fn apply_display(&self, command: &mut Command) {
+        command.arg("/dynamic-resolution");
+        if self.open_fullscreen || self.multimon {
+            command.arg("/f");
+            return;
+        }
+
+        let [width, height] = self.window_size.unwrap_or([1280, 720]);
+        let scale = self.window_scale.unwrap_or(1.0).clamp(1.0, 4.0);
+        // Keep dimensions within the RDP display-control limits, also for
+        // older clients and malformed hints received via the local bus.
+        let pixels = |length| ((f64::from(length) * scale).round() as u32).clamp(200, 8192);
+        command.arg(format!("/size:{}x{}", pixels(width), pixels(height)));
+    }
+
     fn display_target(&self) -> String {
         let host = if self.host.is_empty() {
             self.desktop_ip.map(|ip| ip.to_string()).unwrap_or_default()
@@ -443,6 +461,45 @@ mod target_tests {
     }
 
     #[test]
+    fn display_arguments_follow_the_current_monitor_and_mode() {
+        let mut settings = vpn_settings().desktop;
+        let display = |settings: &DesktopSettings| {
+            let mut command = Command::new("freerdp");
+            settings.apply_display(&mut command);
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(display(&settings), ["/dynamic-resolution", "/f"]);
+        settings.open_fullscreen = false;
+        assert_eq!(
+            display(&settings),
+            ["/dynamic-resolution", "/size:1920x1080"]
+        );
+        settings.window_size = Some([1632, 918]);
+        assert_eq!(
+            display(&settings),
+            ["/dynamic-resolution", "/size:2448x1377"]
+        );
+        settings.window_scale = None;
+        assert_eq!(
+            display(&settings),
+            ["/dynamic-resolution", "/size:1632x918"]
+        );
+        settings.window_size = Some([u32::MAX, 0]);
+        assert_eq!(
+            display(&settings),
+            ["/dynamic-resolution", "/size:8192x200"]
+        );
+        settings.open_fullscreen = true;
+        assert_eq!(display(&settings), ["/dynamic-resolution", "/f"]);
+        settings.open_fullscreen = false;
+        settings.multimon = true;
+        assert_eq!(display(&settings), ["/dynamic-resolution", "/f"]);
+    }
+
+    #[test]
     fn rejected_password_is_scoped_to_the_openvpn_file_and_user() {
         let mut state = State::default();
         let mut settings = vpn_settings();
@@ -571,6 +628,7 @@ mod target_tests {
                     "reuseEntraSession": true,
                     "reviewCertificate": true,
                     "openFullscreen": false,
+                    "windowSize": [1440, 810],
                     "multimon": true,
                     "clipboard": true,
                     "securityKeys": true,
@@ -599,6 +657,7 @@ mod target_tests {
         ]));
         assert!(!settings.open_fullscreen);
         assert_eq!(settings.window_scale, Some(1.5));
+        assert_eq!(settings.window_size, Some([1440, 810]));
         let target = settings
             .target_on_tunnel(&vpn_settings.desktop, &vpn_target, &routes)
             .unwrap();
@@ -2044,25 +2103,7 @@ fn open_desktop(
         private_entra,
     )?;
     let sdl_config = crate::rdp_ui::sdl_config(&mut command)?;
-    command.arg("/dynamic-resolution");
-    // The certificate probe shows its own brief window, so give it the same
-    // geometry as the real session; otherwise a small default-sized window
-    // flashes before authentication finishes.
-    if settings.open_fullscreen {
-        command.arg("/f");
-    } else {
-        // Without an explicit size the SDL window opens at FreeRDP's
-        // default and dynamic resolution keeps it there. 720p is the
-        // smallest comfortable windowed desktop; fractional scaling
-        // makes XWayland measure windows in native pixels, so the
-        // shell-reported scale keeps the apparent size constant.
-        let scale = settings.window_scale.unwrap_or(1.0).clamp(1.0, 4.0);
-        command.arg(format!(
-            "/size:{}x{}",
-            (1280.0 * scale).round() as u32,
-            (720.0 * scale).round() as u32
-        ));
-    }
+    settings.apply_display(&mut command);
     if !review_probe {
         if matches!(settings.auth, RdpAuth::Entra) {
             command.env(
