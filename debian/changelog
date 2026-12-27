@@ -1,3 +1,9 @@
+vpn-rdp-gnome (0.5.13~ubuntu26.10) stonking; urgency=medium
+
+  * Quieter notifications, full keyboard passthrough to the RDP window, stalled-VPN auto-reconnect, standard Mutter title bar in windowed mode, and silent certificate renewal across Entra key rotations.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Sun, 27 Dec 2026 12:00:00 +0200
+
 vpn-rdp-gnome (0.5.12~ubuntu26.10) stonking; urgency=medium
 
   * Preserve legacy OpenVPN cipher profiles on modern OpenVPN by appending data-ciphers and data-ciphers-fallback during profile staging.

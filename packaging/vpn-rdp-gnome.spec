@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.12
+Version:        0.5.13
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
