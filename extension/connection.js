@@ -36,6 +36,7 @@ function primaryMonitorScale() {
 export function desktopConfigFrom(settings) {
     const {host, ip} = desktopAddress(settings);
     return {
+        connectionName: settings.get_string('connection-name'),
         windowScale: primaryMonitorScale(),
         host,
         desktopIp: ip || null,

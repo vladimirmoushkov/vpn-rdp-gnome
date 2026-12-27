@@ -9,6 +9,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {configFrom, connectionIssue, desktopConfigFrom, exportDesktopControl,
     request, sessionView, watchSession} from './connection.js';
+import {changeProfile, profileNames} from './profiles.js';
 import {WindowEffects} from './window-effects.js';
 
 function infoRow(menu) {
@@ -33,6 +34,11 @@ export default class VpnRdpGnome extends Extension {
         this._target.label.add_style_class_name('heading');
         this._status = infoRow(menu);
         this._message = infoRow(menu);
+        this._profiles = new PopupMenu.PopupSubMenuMenuItem('Profile', false);
+        this._profiles.label.set_width(265);
+        menu.addMenuItem(this._profiles);
+        this._syncProfiles();
+        this._settings.connectObject('changed::connection-name', () => this._syncProfiles(), this._indicator);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._open = menu.addAction('Connect VPN + RDP', () => this._startConnection(this._view.method));
         this._connect = menu.addAction('Connect VPN', () => this._startConnection('Connect'));
@@ -54,6 +60,25 @@ export default class VpnRdpGnome extends Extension {
         menu.connect('open-state-changed', (_, open) => {
             if (open) this._refresh();
         });
+    }
+
+    _syncProfiles() {
+        const selected = this._settings.get_string('connection-name');
+        const names = profileNames(this._settings);
+        this._profiles.visible = names.length > 1 || selected !== 'Default';
+        this._profiles.label.text = 'Profile · ' + selected;
+        this._profiles.menu.removeAll();
+        for (const name of names) {
+            const item = this._profiles.menu.addAction(name, () => {
+                if (name === selected || this._state.vpn !== 'off') return;
+                const cancel = this._cancel;
+                changeProfile(this._settings, 'select', name, cancel).catch(error => {
+                    if (!cancel.is_cancelled()) Main.notify('VPN Remote Desktop', error.message);
+                });
+            });
+            item.label.set_width(245);
+            item.setOrnament(name === selected ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+        }
     }
 
     _activate(fullscreen) {
@@ -112,6 +137,7 @@ export default class VpnRdpGnome extends Extension {
         this._view = view;
         const {connected, active, opening, busy, canLaunch} = view;
         const {vpn} = this._state;
+        this._profiles.setSensitive(vpn === 'off');
         const issue = canLaunch && connectionIssue(view.method, config);
         const updates = [
             [this._icon, 'icon_name', connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic'],

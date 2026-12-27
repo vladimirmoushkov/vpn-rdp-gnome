@@ -1,6 +1,6 @@
 # Repository guide
 
-VPN Remote Desktop for GNOME targets GNOME Shell 51 on Linux. It uses NetworkManager to start an OpenVPN split tunnel and FreeRDP 3.33.1 or later in the 3.x series to open one Windows desktop.
+VPN Remote Desktop for GNOME targets GNOME Shell 51 on Linux. It uses NetworkManager to start an OpenVPN split tunnel and FreeRDP 3.33.1 or later in the 3.x series to open one Windows desktop at a time.
 
 ## Code map
 
@@ -9,6 +9,8 @@ VPN Remote Desktop for GNOME targets GNOME Shell 51 on Linux. It uses NetworkMan
 - `extension/` contains the GNOME Shell extension, shared Adwaita preferences, standalone settings app, autostart, and GSettings schema. Keep `configFrom()` in `extension/connection.js`, Rust's `Settings`, and schema defaults compatible with existing installations.
 - `packaging/` contains the systemd user and D-Bus units, Polkit and `/etc/hosts` helper, Entra helpers, and common install staging. Package entry points are `PKGBUILD`, `packaging/vpn-rdp-gnome.spec`, and `debian/rules`.
 - Home and the top-bar menu use `sessionView()` and `watchSession()` in `extension/connection.js`. Keep the older D-Bus methods available during upgrades. Only the Shell extension activates a tracked desktop window.
+
+The selected connection uses the original GSettings keys. `extension/profiles.js` saves inactive profiles atomically. Decide whether new keys belong in its per-profile list. Keep credentials in GNOME Keyring. The clipboard report in `extension/diagnostics.js` uses fixed labels and validated version numbers.
 
 ## Behavior to preserve
 

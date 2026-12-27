@@ -1,6 +1,6 @@
 # VPN Remote Desktop for GNOME
 
-A GNOME 51 top-bar extension and Rust user service for connecting one OpenVPN split tunnel to one Windows desktop. Based on the workflow in [VPN Remote Desktop for Windows](https://github.com/vladimirmoushkov/vpn-rdp-tray).
+A GNOME 51 top-bar extension and Rust user service for connecting to saved Windows desktops over OpenVPN, one split tunnel at a time. Based on the workflow in [VPN Remote Desktop for Windows](https://github.com/vladimirmoushkov/vpn-rdp-tray).
 
 ## Install
 
@@ -38,6 +38,16 @@ gnome-extensions enable vpn-rdp-gnome@vladimirmoushkov.github.io
 
 If GNOME has not discovered the system extension yet, log out and back in, then run the enable command. Open the VPN icon in the top bar and choose **Preferences**, or press **Super** and search for **VPN Remote Desktop**. The app-menu launcher provides the same settings and can connect the VPN while the extension is disabled.
 
+## Profiles and diagnostics in 0.7.0
+
+These features are on the development branch. For the published packages above, see the [0.6.0 connection guide](https://github.com/vladimirmoushkov/vpn-rdp-gnome/blob/v0.6.0/README.md#connect).
+
+Your existing settings appear as **Default**. On **Home**, use the menu beside **Connection profile** to add a blank profile, duplicate the current one, rename it or remove it. Select a profile on Home or in the top-bar menu. Finish pending edits and disconnect the VPN before switching. Switching profiles never starts a connection.
+
+Each profile remembers its OpenVPN file, VPN and desktop settings, display mode, device sharing, startup and recovery choices. Only the selected profile can start at login. Window effects and shortcuts are shared. Removing a profile keeps the original OpenVPN file, system host mappings and GNOME Keyring entries. Profiles using the same OpenVPN file share its TOTP seed and use the same saved password when the VPN username matches.
+
+Choose **Check setup** on Home to check the session service, saved desktop settings, OpenVPN file readability, NetworkManager, default routing, FreeRDP and, when selected, Microsoft Entra support. These local checks leave the connection state alone. They cannot confirm that a VPN server or Windows PC is reachable. **Copy report** copies the app version and check results with troubleshooting hints. It omits names, addresses, paths, credentials and raw logs. For machine-readable dependency checks, run `vpn-rdp-gnome doctor --json`.
+
 ## Connect
 
 1. On **Home**, choose **Set up VPN**. Select the original `.ovpn` file and enter the VPN username. Leave **Ask every time** selected if you use NetworkManager and a separate authenticator.
@@ -51,7 +61,7 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 
 On **VPN**, choose **Saved password** to save and use a password without adding a code. Choose **Password + TOTP** to require a saved authenticator seed. Upgrades with saved credentials retain automatic seed detection until you select a different method.
 
-Passwords are saved per profile and VPN username. A TOTP seed belongs to the profile. Both are stored in GNOME Keyring and accessible to your signed-in account. Switching methods keeps existing secrets. To delete one, select the method that shows it and choose **Remove**. Select **Ask every time** to return to manual sign-in.
+Passwords are saved per OpenVPN file and VPN username. A TOTP seed belongs to the OpenVPN file. Both are stored in GNOME Keyring and accessible to your signed-in account. Switching methods keeps existing secrets. To delete one, select the method that shows it and choose **Remove**. Select **Ask every time** to return to manual sign-in.
 
 If your profile permits local authenticator enrollment, enter a Base32 seed or use the `hex:` prefix. Match the algorithm and period to your enrollment before saving the seed. The app adds a fresh six-digit code to the saved password. With only a seed saved, it asks for your password and offers to remember it. If the VPN rejects saved credentials, choose **Connect VPN** to sign in again.
 

@@ -27,7 +27,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Check Linux dependencies and FreeRDP capabilities locally.
-    Doctor,
+    Doctor {
+        /// Report independent local checks as booleans without paths or command output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the GNOME extension's per-user session service.
     Serve,
     /// Manage private credentials in GNOME Keyring.
@@ -184,6 +188,42 @@ fn entra_helper() -> Option<PathBuf> {
         })
 }
 
+fn supports_entra(config: &str, external: bool) -> bool {
+    feature(config, "WITH_AAD")
+        && (external || ENTRA_HELPERS.iter().any(|helper| feature(config, helper)))
+}
+
+fn local_checks() -> serde_json::Value {
+    // Keep checking independent components when one is missing. Avoid exposing
+    // raw command output, routes or account information in a copied report.
+    let network_manager = read(nmcli().args(["-w", "5", "-t", "-f", "RUNNING", "general"]))
+        .is_ok_and(|status| status.trim() == "running");
+    let routes = default_routes().is_ok_and(|routes| !routes.is_empty());
+    let client = freerdp();
+    let entra = client
+        .as_ref()
+        .is_ok_and(|(_, _, config)| supports_entra(config, entra_helper().is_some()));
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "networkManager": network_manager,
+        "defaultRoute": routes,
+        "freeRdp": client.is_ok(),
+        "entra": entra,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostics_and_launch_require_aad_and_a_helper() {
+    assert!(!supports_entra("WITH_AAD=OFF", true));
+    assert!(!supports_entra("WITH_AAD=ON", false));
+    assert!(supports_entra("WITH_AAD=ON", true));
+    assert!(supports_entra(
+        "WITH_AAD=ON WITH_XDG_AAD_AUTH_HELPER=1",
+        false
+    ));
+}
+
 fn doctor() -> Result<()> {
     let nm = read(nmcli().args(["-t", "-f", "RUNNING", "general"]))?;
     ensure!(nm.trim() == "running", "NetworkManager is unavailable");
@@ -241,9 +281,7 @@ fn rdp_command(
             );
             let external = entra_helper();
             ensure!(
-                feature(&config, "WITH_AAD")
-                    && (external.is_some()
-                        || ENTRA_HELPERS.iter().any(|helper| feature(&config, helper))),
+                supports_entra(&config, external.is_some()),
                 "FreeRDP needs an Entra browser helper"
             );
             if certificate_mode == CertificateMode::Probe {
@@ -435,7 +473,11 @@ fn runtime_dir() -> Result<PathBuf> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Action::Doctor => doctor(),
+        Action::Doctor { json: false } => doctor(),
+        Action::Doctor { json: true } => {
+            println!("{}", local_checks());
+            Ok(())
+        }
         Action::Serve => service::serve(),
         Action::Keyring { action } => keyring::run(action),
         Action::ImportCheck(import) => {

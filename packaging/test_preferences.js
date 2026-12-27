@@ -35,6 +35,8 @@ const {default: Gtk} = await import('gi://Gtk?version=4.0');
 const {buildPreferences} = await import('../extension/preferences.js');
 
 const {configFrom, exportDesktopControl, sessionView} = await import('../extension/connection.js');
+const {changeProfile, profileNames} = await import('../extension/profiles.js');
+const {checkResults} = await import('../extension/diagnostics.js');
 const name = 'io.github.vladimirmoushkov.VpnRdpGnome';
 const directory = GLib.dir_make_tmp('vpn-rdp-preferences-XXXXXX');
 const helper = `${directory}/helper`;
@@ -98,6 +100,10 @@ async function checkPreferences(window) {
     const external = new Gio.Settings({settings_schema: settings.settings_schema});
     GLib.file_set_contents(profile, '');
     GLib.file_set_contents(helper, `#!/bin/sh
+if [ "$1" = doctor ]; then
+    echo '{"version":"0.7.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"entra":false,"debug":"never-print"}'
+    exit 0
+fi
 case "$2" in
     status)
         case "$*" in
@@ -132,10 +138,82 @@ esac
     settings.set_string('rdp-user', 'user@example.invalid');
     window.set_visible_page(page('Home'));
     assert(button(window, 'Connect VPN + RDP')?.sensitive, 'Missing combined action');
+    const profiles = row('Connection profile');
+    const cancel = new Gio.Cancellable();
+    assert(profiles.selected_item.string === 'Default', 'Existing settings lost on upgrade');
+    const change = (action, name) => changeProfile(settings, action, name, cancel);
+    async function rejected(action, name) {
+        try {
+            await change(action, name);
+        } catch {
+            return;
+        }
+        throw new Error('Invalid profile change accepted');
+    }
+    settings.set_boolean('clipboard', true);
+    settings.set_boolean('window-glow', false);
+    const manage = [...widgets(profiles)].find(w => w instanceof Gtk.MenuButton);
+    manage.popup();
+    button(manage.popover, 'Add profile').emit('clicked');
+    await waitFor(() => window.visible_dialog?.heading === 'Add profile', 'Missing profile dialog');
+    const create = window.visible_dialog;
+    create.extra_child.text = 'Default';
+    assert(!create.get_response_enabled('apply'), 'Duplicate profile name accepted');
+    create.extra_child.text = ' Lab ';
+    button(create, 'Save').emit('clicked');
+    await waitFor(() => !window.visible_dialog && settings.get_string('connection-name') === 'Lab',
+        'Add profile failed');
+    assert(!settings.get_string('profile') && !settings.get_string('host') &&
+        !settings.get_boolean('clipboard') && !settings.get_boolean('window-glow'), 'New profile leaked settings');
+    assert(profiles.selected_item.string === 'Lab', 'Selection failed to sync');
+    await rejected('add', 'default');
+    await rejected('rename', ' ');
+    settings.set_string('host', 'lab.invalid');
+    await change('duplicate', 'Copy');
+    assert(settings.get_string('host') === 'lab.invalid', 'Copy missing target');
+    await change('rename', 'Test');
+    await change('remove');
+    assert(profileNames(settings).join() === 'Default,Lab', 'Wrong profile removed');
+    assert(settings.get_string('host') === 'first.example.invalid' && settings.get_boolean('clipboard'),
+        'Existing profile missing after restore');
+    profiles.selected = 1;
+    await waitFor(() => settings.get_string('connection-name') === 'Lab' && profiles.sensitive, 'Profile selector failed');
+    assert(row('Desktop hostname').text === 'lab.invalid', 'Profile address stayed stale');
+    row('Desktop hostname').text = 'draft.invalid';
+    assert(!profiles.sensitive, 'Profile change enabled during an address edit');
+    await rejected('select', 'Default');
+    assert(row('Desktop hostname').text === 'draft.invalid', 'External switch lost pending edits');
+    button(row('Apply desktop address'), 'Revert').emit('clicked');
+    assert(profiles.sensitive, 'Revert failed to enable profiles');
+    await change('remove');
+    await rejected('remove');
+    assert(external.get_string('profile') === profile && profiles.selected_item.string === 'Default',
+        'Original OpenVPN file not restored');
+    await change('rename', 'Private label');
+    button(window, 'Check setup').emit('clicked');
+    await waitFor(() => window.visible_dialog?.get_response_enabled('copy'), 'Local checks did not finish');
+    const checks = window.visible_dialog;
+    assert(checks.body.startsWith('Local checks passed'), [...widgets(checks)]
+        .filter(w => w instanceof Adw.ActionRow && w.subtitle).map(w => w.title).join(', '));
+    button(checks, 'Copy report').emit('clicked');
+    await waitFor(() => !window.visible_dialog, 'Report did not close');
+    const report = await new Promise(resolve => window.get_clipboard().read_text_async(null,
+        (clipboard, result) => resolve(clipboard.read_text_finish(result))));
+    assert(report.startsWith('VPN Remote Desktop 0.7.0') && report.includes('OK · FreeRDP'), 'Missing check results');
+    for (const secret of ['never-print', 'first.example.invalid', 'user@example.invalid', profile, 'Private label'])
+        assert(!report.includes(secret), 'Private data in report');
+    const failed = checkResults({...configFrom(settings), auth: 'entra'}, null, false,
+        {version: 'invalid-path', freeRdp: true, entra: false});
+    assert(failed.report.includes('Check · Microsoft Entra') && !failed.report.includes('invalid-path'),
+        'Missing Entra warning or unsafe version in report');
+    assert(checkResults(configFrom(settings), null, false, null).report.includes('Check · Local dependencies'),
+        'Missing CLI failure warning');
     update('connecting', 'closed', 'Preparing VPN…', false, 0, 0, '');
     await waitFor(() => button(window, 'Cancel VPN')?.sensitive, 'Missing VPN cancellation');
     update('connected', 'closed', 'VPN connected', false, 0, 3900, '');
     await waitFor(() => button(window, 'Connect RDP')?.sensitive, 'Missing RDP action for an active VPN');
+    assert(!profiles.sensitive, 'Profile change allowed while connected');
+    await rejected('add', 'Busy');
     assert(row('Split-tunnel VPN').subtitle.includes('1 h 5 min'), 'Incorrect VPN duration');
     const connect = button(window, 'Connect RDP');
     external.set_uint('port', 3399);
@@ -151,7 +229,7 @@ esac
     connect.emit('clicked');
     await waitFor(() => launches.length > 0, 'No RDP request received');
     assert(launches.length === 1 && launches[0].host === 'second.example.invalid' &&
-        launches[0].port === 3399 && launches[0].auth === 'entra', 'Incorrect RDP target or settings');
+        launches[0].port === 3399 && launches[0].auth === 'entra' && launches[0].connectionName === 'Private label', 'Incorrect RDP target or settings');
 
     update('connected', 'opening', 'Signing in…', false, 0, 3900, 'second.example.invalid:3399');
     await waitFor(() => button(window, 'Cancel RDP sign-in')?.sensitive, 'Missing RDP cancellation');

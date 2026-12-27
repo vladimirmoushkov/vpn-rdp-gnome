@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="io.github.vladimirmoushkov.VpnRdpGnome" path="/io/github/vladimirmoushkov/vpn-rdp-gnome/">
+    <key name="connection-name" type="s"><default>'Default'</default></key>
+    <key name="saved-connections" type="a(sa{sv})"><default>[]</default></key>
     <key name="profile" type="s"><default>''</default></key>
     <key name="routes" type="s"><default>''</default></key>
     <key name="vpn-subnet" type="s"><default>''</default></key>

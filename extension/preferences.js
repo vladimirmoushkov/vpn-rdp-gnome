@@ -3,6 +3,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 import Pango from 'gi://Pango';
+import {showChecks} from './diagnostics.js';
+import {changeProfile, draftGuard, profileNameIssue, profileNames} from './profiles.js';
 import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, request,
     sessionView, shellName, showDesktop, watchSession} from './connection.js';
 
@@ -96,6 +98,12 @@ function desktopAddressGroup(page, settings, onPending) {
         ipRow.text = address.ip;
         changed();
     }
+    function showTargetProfile() {
+        group.title = 'Desktop address · ' + GLib.markup_escape_text(settings.get_string('connection-name'), -1);
+        reload();
+    }
+    settings.connect('changed::connection-name', showTargetProfile);
+    showTargetProfile();
     hostRow.connect('changed', changed);
     ipRow.connect('changed', changed);
     for (const key of ['host', 'desktop-ip', 'address-saved', 'routes']) {
@@ -113,6 +121,7 @@ function desktopAddressGroup(page, settings, onPending) {
     changed();
 
     async function apply() {
+        const original = settings.get_string('connection-name');
         const host = hostRow.text.trim().replace(/\.$/, '').toLowerCase();
         const ip = ipRow.text.trim();
         if (!host && !ip) {
@@ -144,6 +153,8 @@ function desktopAddressGroup(page, settings, onPending) {
                     throw new Error(error || 'Could not check /etc/hosts.');
                 }
             }
+            if (settings.get_string('connection-name') !== original)
+                throw new Error('The active profile changed while saving the address.');
             const current = desktopAddress(settings);
             if (current.host !== address.host || current.ip !== address.ip)
                 throw new Error('Address changed elsewhere. Revert to load it or save your edits.');
@@ -185,6 +196,11 @@ function vpnRoutingGroup(page, settings, window, binary, onPending) {
         row.remove_css_class('error');
         updatePending();
     });
+    settings.connect('changed::connection-name', () => {
+        saved = settings.get_string('vpn-subnet');
+        row.text = saved;
+        updatePending();
+    });
     settings.connect('changed::vpn-subnet', () => {
         const dirty = row.text.trim() !== saved;
         saved = settings.get_string('vpn-subnet');
@@ -196,9 +212,12 @@ function vpnRoutingGroup(page, settings, window, binary, onPending) {
     row.connect('apply', async () => {
         const input = row.text.trim();
         const previous = saved;
+        const original = settings.get_string('connection-name');
         row.sensitive = false;
         try {
             const subnet = input ? await runHelper([binary, 'route-check', '--', input]) : '';
+            if (settings.get_string('connection-name') !== original)
+                throw new Error('The active profile changed while applying the VPN subnet.');
             row.text = subnet;
             if (previous !== saved) throw new Error('VPN subnet changed elsewhere. Apply again to overwrite it.');
             if (!settings.set_string('vpn-subnet', subnet)) throw new Error('Could not save the VPN subnet.');
@@ -212,7 +231,114 @@ function vpnRoutingGroup(page, settings, window, binary, onPending) {
     });
 }
 
-function connectionGroup(page, vpnPage, desktopPage, settings, window) {
+function profileGroup(page, settings, window, cancel) {
+    const group = new Adw.PreferencesGroup();
+    const row = choice(group, 'Connection profile', [], 0);
+    row.use_markup = false;
+    const menu = new Gtk.MenuButton({icon_name: 'view-more-symbolic', tooltip_text: 'Manage profiles',
+        valign: Gtk.Align.CENTER, css_classes: ['flat']});
+    const options = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2});
+    menu.popover = new Gtk.Popover({child: options});
+    row.add_suffix(menu);
+    page.add(group);
+    let updating = false;
+    let saving = false;
+    let blocked = '';
+    let names = [];
+    let selected;
+    addAction('Add profile', 'add');
+    addAction('Duplicate profile', 'duplicate');
+    addAction('Rename profile', 'rename');
+    const remove = addAction('Remove profile', 'remove');
+
+    function addAction(label, action) {
+        const item = button(label, () => {
+            menu.popdown();
+            const original = selected;
+            const deleting = action === 'remove';
+            const dialog = new Adw.AlertDialog({heading: deleting ? 'Remove this profile?' : label,
+                body: deleting ? 'Only the saved settings for “' + original +
+                    '” will be removed. The OpenVPN file and keyring entries will stay.' :
+                    'Choose a unique name for this connection.', body_use_markup: false,
+                close_response: 'cancel', default_response: deleting ? 'cancel' : 'apply'});
+            dialog.add_response('cancel', 'Cancel');
+            dialog.add_response('apply', deleting ? 'Remove' : 'Save');
+            dialog.set_response_appearance('apply', deleting ?
+                Adw.ResponseAppearance.DESTRUCTIVE : Adw.ResponseAppearance.SUGGESTED);
+            let input;
+            if (!deleting) {
+                input = new Gtk.Entry({placeholder_text: 'Profile name', max_length: 64,
+                    text: action === 'rename' ? original : '', activates_default: true});
+                dialog.extra_child = input;
+                const validate = () => {
+                    const issue = profileNameIssue(settings, input.text, action === 'rename');
+                    dialog.set_response_enabled('apply', !issue);
+                    dialog.body = issue && input.text ? issue : 'Choose a unique name for this connection.';
+                };
+                input.connect('changed', validate);
+                validate();
+            }
+            dialog.connect('response', (_, response) => {
+                if (response !== 'apply') return;
+                if (selected !== original || blocked) {
+                    window.add_toast(new Adw.Toast({title: blocked || 'The selected profile changed.'}));
+                    return;
+                }
+                apply(action, input?.text);
+            });
+            dialog.present(window);
+            input?.grab_focus();
+        });
+        item.add_css_class('flat');
+        options.append(item);
+        return item;
+    }
+
+    async function apply(action, name) {
+        if (saving || blocked) return;
+        saving = true;
+        row.sensitive = false;
+        try {
+            await changeProfile(settings, action, name, cancel, () => !blocked);
+        } catch (error) {
+            if (!cancel.is_cancelled()) window.add_toast(new Adw.Toast({title: error.message}));
+        } finally {
+            saving = false;
+            if (!cancel.is_cancelled()) sync();
+        }
+    }
+
+    function sync() {
+        updating = true;
+        names = profileNames(settings);
+        selected = settings.get_string('connection-name');
+        row.model = Gtk.StringList.new(names);
+        row.selected = names.indexOf(selected);
+        remove.sensitive = names.length > 1;
+        row.sensitive = !saving && !blocked;
+        updating = false;
+    }
+    sync();
+    row.connect('notify::selected', () => {
+        if (updating) return;
+        const name = names[row.selected];
+        if (!name || name === selected) return;
+        // The current selection stays visible until the service confirms it is idle.
+        updating = true;
+        row.selected = names.indexOf(selected);
+        updating = false;
+        apply('select', name);
+    });
+    const signal = settings.connect('changed::connection-name', sync);
+    cancel.connect(() => settings.disconnect(signal));
+    return reason => {
+        blocked = reason;
+        row.sensitive = !saving && !blocked;
+        row.subtitle = reason;
+    };
+}
+
+function connectionGroup(page, vpnPage, desktopPage, settings, window, credentials, binary) {
     const cancel = new Gio.Cancellable();
     let state = {message: 'Checking connection…'};
     let addressPending = false;
@@ -235,6 +361,8 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window) {
     for (const widget of [icon, title, detail, primary]) box.append(widget);
     hero.add(box);
     page.add(hero);
+    const blockProfiles = profileGroup(page, settings, window, cancel);
+    const guard = draftGuard(cancel);
 
     const actions = new Adw.PreferencesGroup();
     const vpnRow = new Adw.ActionRow({title: 'Split-tunnel VPN'});
@@ -254,6 +382,12 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window) {
     const feedback = new Adw.PreferencesGroup();
     const message = new Gtk.Label({wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, xalign: 0, selectable: true});
     feedback.add(message);
+    const checks = button('Check setup', () => showChecks(window, settings,
+        () => runHelper([binary, 'doctor', '--json'])));
+    checks.halign = Gtk.Align.CENTER;
+    checks.margin_top = 8;
+    checks.add_css_class('flat');
+    feedback.add(checks);
     page.add(feedback);
 
     const preferences = new Adw.PreferencesGroup({title: 'Startup and recovery'});
@@ -278,6 +412,11 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window) {
         const view = sessionView(state, config);
         const {connected, active, opening, busy, canLaunch, method, target, saved} = view;
         const issue = canLaunch ? launchIssue(method, config) : '';
+        const drafts = addressPending ? 'Save or revert the desktop address first.' :
+            subnetPending ? 'Apply or revert the VPN subnet first.' :
+            credentials.some(check => check()) ? 'Save or clear the pending VPN credentials first.' : '';
+        guard(Boolean(drafts));
+        blockProfiles(state.vpn !== 'off' ? 'Switch profiles while disconnected.' : drafts);
         const pending = addressPending || (subnetPending && !connected);
         title.label = target || 'VPN Remote Desktop';
         const auth = config.auth === 'entra' ? 'Microsoft Entra' : 'Classic Windows';
@@ -376,6 +515,7 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window) {
         return false;
     });
     return {
+        updateActions,
         addressChanged(pending) {
             addressPending = pending;
             updateActions();
@@ -387,7 +527,7 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window) {
     };
 }
 
-function credential(group, settings, window, binary, {kind, algorithm, period}) {
+function credential(group, settings, window, binary, {kind, algorithm, period}, pendingChanged) {
     const password = kind === 'saved-password';
     const title = password ? 'VPN password' : 'TOTP seed';
     const row = new Adw.PasswordEntryRow({title});
@@ -418,6 +558,7 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
     function updateButtons() {
         save.sensitive = !working && Boolean(identity()) && row.get_text().length > 0;
         forget.sensitive = !working && saved;
+        pendingChanged();
     }
 
     function showStatus() {
@@ -425,7 +566,7 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
         if (password)
             status.subtitle = saved ? 'Saved for this account.' : 'No password saved for this account.';
         else
-            status.subtitle = saved ? 'Saved for this profile.' : 'No seed saved for this profile.';
+            status.subtitle = saved ? 'Saved for this OpenVPN file.' : 'No seed saved for this OpenVPN file.';
         updateButtons();
     }
 
@@ -510,7 +651,8 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
     }
     group.connect('notify::visible', onIdentityChanged);
     row.connect('changed', updateButtons);
-    const signals = [settings.connect('changed::profile', onIdentityChanged)];
+    const signals = [settings.connect('changed::profile', onIdentityChanged),
+        settings.connect('changed::connection-name', onIdentityChanged)];
     if (password) signals.push(settings.connect('changed::vpn-user', onIdentityChanged));
     window.connect('close-request', () => {
         closed = true;
@@ -519,6 +661,7 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
         return false;
     });
     refresh();
+    return () => working || Boolean(row.get_text());
 }
 
 export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gnome') {
@@ -532,8 +675,15 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     vpn.add(keyring);
     window.add(vpn);
 
+    function showProfile() {
+        const name = GLib.markup_escape_text(settings.get_string('connection-name'), -1);
+        connection.description = 'Editing profile · ' + name;
+    }
+    settings.connect('changed::connection-name', showProfile);
+    showProfile();
     const profile = entry(connection, settings, 'profile', 'Original .ovpn file');
     profile.add_suffix(button('Choose…', () => {
+        const original = settings.get_string('connection-name');
         const chooser = new Gtk.FileDialog({title: 'Choose an OpenVPN profile'});
         const filter = new Gtk.FileFilter({name: 'OpenVPN profiles'});
         filter.add_pattern('*.ovpn');
@@ -541,7 +691,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
         chooser.open(window, null, (dialog, result) => {
             try {
                 const path = dialog.open_finish(result)?.get_path();
-                if (path) settings.set_string('profile', path);
+                if (path && original === settings.get_string('connection-name')) settings.set_string('profile', path);
             } catch (error) {
                 if (!error.matches(Gtk.DialogError, Gtk.DialogError.DISMISSED))
                     window.add_toast(new Adw.Toast({title: 'Could not open the selected profile'}));
@@ -587,7 +737,9 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     settings.connect('changed::use-keyring', syncMethod);
     settings.connect('changed::totp-mode', syncMethod);
     syncMethod();
-    credential(keyring, settings, window, binary, {kind: 'saved-password'});
+    let actions;
+    const pendingChanged = () => actions?.updateActions();
+    const passwordPending = credential(keyring, settings, window, binary, {kind: 'saved-password'}, pendingChanged);
     const options = new Adw.ExpanderRow({title: 'Authenticator settings',
         subtitle: 'Choose the algorithm and period before saving a seed.'});
     const algorithm = new Adw.ComboRow({title: 'Algorithm', model: Gtk.StringList.new(['SHA-1', 'SHA-256', 'SHA-512'])});
@@ -596,10 +748,11 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     options.add_row(algorithm);
     options.add_row(period);
     authenticator.add(options);
-    credential(authenticator, settings, window, binary, {kind: 'totp-seed', algorithm, period});
+    const seedPending = credential(authenticator, settings, window, binary,
+        {kind: 'totp-seed', algorithm, period}, pendingChanged);
 
     window.add(desktop);
-    const actions = connectionGroup(home, vpn, desktop, settings, window);
+    actions = connectionGroup(home, vpn, desktop, settings, window, [passwordPending, seedPending], binary);
     vpnRoutingGroup(vpn, settings, window, binary, actions.subnetChanged);
     desktopAddressGroup(desktop, settings, actions.addressChanged);
     const target = new Adw.PreferencesGroup({title: 'Windows desktop'});

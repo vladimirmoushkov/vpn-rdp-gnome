@@ -68,6 +68,8 @@ impl TotpMode {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopSettings {
+    #[serde(default)]
+    connection_name: String,
     host: String,
     #[serde(default)]
     desktop_ip: Option<IpAddr>,
@@ -93,6 +95,10 @@ fn enabled_by_default() -> bool {
 }
 
 impl Settings {
+    fn password_account(&self) -> (PathBuf, String) {
+        (self.profile.clone(), self.vpn_user.trim().to_owned())
+    }
+
     fn validate(&self) -> Result<Option<IpNet>> {
         ensure!(
             self.profile.is_absolute() && self.profile.is_file(),
@@ -176,6 +182,10 @@ impl DesktopSettings {
         vpn_target: &DesktopTarget,
         routes: &[IpNet],
     ) -> Result<DesktopTarget> {
+        ensure!(
+            self.connection_name == vpn_settings.connection_name,
+            "The active VPN belongs to another profile. Disconnect it and connect the selected profile."
+        );
         // Keep the addresses resolved before VPN sign-in when only the port or
         // other desktop options changed.
         let mut target =
@@ -350,7 +360,7 @@ mod target_tests {
 
     #[test]
     fn rejected_saved_password_only_prompts_for_interactive_connect() {
-        assert!(!State::default().rejected_saved_password);
+        assert!(State::default().rejected_accounts.is_empty());
         assert!(ensure_password_prompt_allowed(false, false).is_ok());
         assert!(ensure_password_prompt_allowed(false, true).is_ok());
         assert!(ensure_password_prompt_allowed(true, true).is_ok());
@@ -430,6 +440,48 @@ mod target_tests {
             "securityKeys": false,
             "windowScale": 1.5,
         })
+    }
+
+    #[test]
+    fn rejected_password_is_scoped_to_the_openvpn_file_and_user() {
+        let mut state = State::default();
+        let mut settings = vpn_settings();
+        state.rejected_accounts.insert(settings.password_account());
+        settings.desktop.connection_name = "Renamed".into();
+        assert!(
+            state
+                .rejected_accounts
+                .contains(&settings.password_account())
+        );
+        settings.vpn_user = "another-user".into();
+        assert!(
+            !state
+                .rejected_accounts
+                .contains(&settings.password_account())
+        );
+        settings.vpn_user = "vpn-user".into();
+        settings.profile = "/tmp/other.ovpn".into();
+        assert!(
+            !state
+                .rejected_accounts
+                .contains(&settings.password_account())
+        );
+    }
+
+    #[test]
+    fn another_profile_cannot_reuse_the_same_tunnel_even_for_the_same_address() {
+        let mut first = vpn_settings().desktop;
+        first.connection_name = "Office".into();
+        let target = first.resolve_target().unwrap();
+        let routes = ["10.20.30.0/24".parse().unwrap()];
+        let mut second = first.clone();
+        assert!(second.target_on_tunnel(&first, &target, &routes).is_ok());
+        second.connection_name = "Lab".into();
+        let err = second
+            .target_on_tunnel(&first, &target, &routes)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("another profile"));
     }
 
     #[test]
@@ -605,7 +657,7 @@ struct State {
     rdp: &'static str,
     message: String,
     error: bool,
-    rejected_saved_password: bool,
+    rejected_accounts: BTreeSet<(PathBuf, String)>,
     window_pid: u32,
     connected_at: Option<Instant>,
     desktop_target: String,
@@ -619,7 +671,7 @@ impl Default for State {
             rdp: "closed",
             message: String::new(),
             error: false,
-            rejected_saved_password: false,
+            rejected_accounts: BTreeSet::new(),
             window_pid: 0,
             connected_at: None,
             desktop_target: String::new(),
@@ -1501,7 +1553,7 @@ fn run_session(
             }
             .into();
             state.error = false;
-            state.rejected_saved_password = false;
+            state.rejected_accounts.remove(&settings.password_account());
             if desktop_deadline
                 .take()
                 .is_some_and(|deadline| Instant::now() < deadline)
@@ -1701,7 +1753,11 @@ fn connect_vpn(
         }
         let mut message = error.to_string();
         if rejected && supplied_credential {
-            status.lock().unwrap().rejected_saved_password = true;
+            status
+                .lock()
+                .unwrap()
+                .rejected_accounts
+                .insert(settings.password_account());
             if !message.contains("Connect VPN again to enter a new password") {
                 message.push_str(
                     " Choose Connect VPN again to enter a new password, or update it in VPN Preferences.",
@@ -2272,7 +2328,11 @@ fn saved_sign_in(
     interactive: bool,
 ) -> Result<(Option<SavedSignIn>, bool, bool)> {
     let profile = &settings.profile;
-    let rejected_saved_password = status.lock().unwrap().rejected_saved_password;
+    let rejected_saved_password = status
+        .lock()
+        .unwrap()
+        .rejected_accounts
+        .contains(&settings.password_account());
     ensure_password_prompt_allowed(rejected_saved_password, interactive)?;
     notify(status, "Checking GNOME Keyring for your VPN sign-in…");
     let seed = match keyring::forget(profile, keyring::Kind::VpnPassword)
@@ -2321,7 +2381,11 @@ fn saved_sign_in(
             let (password, remember) = prompt_password(cancelled)?;
             let failed =
                 remember && !remember_password_in_keyring(profile, &settings.vpn_user, &password);
-            status.lock().unwrap().rejected_saved_password = false;
+            status
+                .lock()
+                .unwrap()
+                .rejected_accounts
+                .remove(&settings.password_account());
             (password, failed, remember && !failed)
         }
     };
