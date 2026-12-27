@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.7.0-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.8.0-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.7.0
+  --source-ref refs/tags/v0.8.0
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.7.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.8.0-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.7.0-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.8.0-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.7.0.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.8.0.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -46,9 +46,9 @@ Each profile remembers its OpenVPN file, VPN and desktop settings, display mode,
 
 Choose **Check setup** on Home to check the session service, saved desktop settings, OpenVPN file readability, NetworkManager, default routing, FreeRDP and, when selected, Microsoft Entra support. These local checks leave the connection state alone. They cannot confirm that a VPN server or Windows PC is reachable. **Copy report** copies the app version and check results with troubleshooting hints. It omits names, addresses, paths, credentials and raw logs. For machine-readable dependency checks, run `vpn-rdp-gnome doctor --json`.
 
-## Sharing in 0.8.0 development
+## Sharing
 
-The packages above are for [0.7.0](https://github.com/vladimirmoushkov/vpn-rdp-gnome/blob/v0.7.0/README.md#connect). On the development branch, open **Sharing** to choose what Windows can use for the selected profile. Home and the top bar summarize sharing before you connect. Changes take effect with the next **Connect RDP**. To stop sharing during a session, disconnect RDP, adjust the settings and reconnect. You can leave the VPN up.
+Open **Sharing** to choose what Windows can use for the selected profile. Home and the top bar summarize sharing before you connect. Changes take effect with the next **Connect RDP**. To stop sharing during a session, disconnect RDP, adjust the settings and reconnect. You can leave the VPN up.
 
 - **Clipboard** supports both directions, one direction or off. File transfers have a separate switch and follow the same direction. Profiles upgraded from 0.7.0 keep their previous clipboard behavior.
 - **Shared folder** makes one selected folder available as **Shared** in Windows Explorer under **This PC**. Windows can read, change and delete files in it. Choose a dedicated local folder, then confirm. The app rejects the filesystem root, your entire home directory, symbolic links and paths containing commas, quotes, backslashes or control characters. Use the clear button to stop sharing it on the next connection.

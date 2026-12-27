@@ -1,4 +1,4 @@
-vpn-rdp-gnome (0.8.0~ubuntu26.10) UNRELEASED; urgency=medium
+vpn-rdp-gnome (0.8.0~ubuntu26.10) stonking; urgency=medium
 
   * Add per-profile Sharing controls for clipboard direction, files, audio,
     microphones, cameras, printers, smart cards and security keys.
