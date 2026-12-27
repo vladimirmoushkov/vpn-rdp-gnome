@@ -4,5 +4,5 @@
   "description": "Choose a saved profile to connect an OpenVPN split tunnel and open a Windows desktop.",
   "shell-version": ["51"],
   "settings-schema": "io.github.vladimirmoushkov.VpnRdpGnome",
-  "version": 21
+  "version": 22
 }

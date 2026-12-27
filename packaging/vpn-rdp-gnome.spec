@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.8.0
+Version:        0.9.0
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,6 +53,10 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.9.0-1
+- Add an optional per-profile preview in the top-bar menu after Windows sign-in.
+- Restore the existing window when the preview is selected.
+
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.8.0-1
 - Add per-profile clipboard, folder, audio, video, printer and authentication device settings.
 - Summarize sharing before connection and check folder and device support.

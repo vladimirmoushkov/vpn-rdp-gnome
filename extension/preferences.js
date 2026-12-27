@@ -258,7 +258,7 @@ function profileGroup(page, settings, window, cancel) {
             const original = selected;
             const deleting = action === 'remove';
             const instruction = action === 'duplicate' ?
-                'Choose a unique name. Clipboard, folder and device sharing will start off.' :
+                'Choose a unique name. Desktop preview and clipboard, folder and device sharing will start off.' :
                 'Choose a unique name for this connection.';
             const dialog = new Adw.AlertDialog({heading: deleting ? 'Remove this profile?' : label,
                 body: deleting ? 'Only the saved settings for “' + original +
@@ -805,6 +805,8 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     addSharingPage(window, settings, path => runHelper([binary, 'folder-check', '--', path]));
     const appearance = new Adw.PreferencesGroup({title: 'Window effects'});
     desktop.add(appearance);
+    toggle(appearance, settings, 'desktop-preview', 'Preview desktop in the top bar',
+        'Show this profile’s desktop while the menu is open after Windows sign-in. Select the preview to restore the window.');
     toggle(appearance, settings, 'window-glow', 'Glow around windowed Remote Desktop');
     toggle(appearance, settings, 'fullscreen-glow', 'Glow inside the full-screen edges');
     toggle(appearance, settings, 'fullscreen-controls', 'Show full-screen controls',

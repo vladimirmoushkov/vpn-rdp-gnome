@@ -10,6 +10,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {configFrom, connectionIssue, desktopConfigFrom, exportDesktopControl,
     request, sessionView, sharingSummary, watchSession} from './connection.js';
 import {changeProfile, profileNames} from './profiles.js';
+import {DesktopPreview} from './desktop-preview.js';
 import {WindowEffects} from './window-effects.js';
 
 function infoRow(menu) {
@@ -23,7 +24,6 @@ function infoRow(menu) {
 export default class VpnRdpGnome extends Extension {
     enable() {
         this._settings = this.getSettings();
-        this._effects = new WindowEffects(this._settings);
         this._cancel = new Gio.Cancellable();
         this._state = {message: 'Checking connection…'};
         this._indicator = new PanelMenu.Button(0, 'VPN Remote Desktop');
@@ -43,6 +43,9 @@ export default class VpnRdpGnome extends Extension {
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._open = menu.addAction('Connect VPN + RDP', () => this._startConnection(this._view.method));
         this._connect = menu.addAction('Connect VPN', () => this._startConnection('Connect'));
+        this._preview = new DesktopPreview(menu, this._settings, () => this._activate(false));
+        this._effects = new WindowEffects(this._settings, () => this._updatePreview());
+        Main.sessionMode.connectObject('updated', () => this._updatePreview(), this._indicator);
         this._showDesktop = menu.addAction('Show desktop', () => this._activate(false));
         this._fullscreen = menu.addAction('Toggle full screen', () => this._activate(true));
         this._close = menu.addAction('Disconnect RDP', () => this._call('CloseDesktop'));
@@ -60,7 +63,12 @@ export default class VpnRdpGnome extends Extension {
         });
         menu.connect('open-state-changed', (_, open) => {
             if (open) this._refresh();
+            else this._preview?.clear();
         });
+    }
+
+    _updatePreview() {
+        this._preview?.update(this._state, this._effects?.desktopActor);
     }
 
     _syncProfiles() {
@@ -136,6 +144,7 @@ export default class VpnRdpGnome extends Extension {
         const config = configFrom(this._settings);
         const view = sessionView(this._state, config);
         this._view = view;
+        this._updatePreview();
         const {connected, active, opening, busy, canLaunch} = view;
         const {vpn} = this._state;
         this._profiles.setSensitive(vpn === 'off');
@@ -170,6 +179,8 @@ export default class VpnRdpGnome extends Extension {
         this._unexport?.();
         this._unexport = null;
         this._dialog?.destroy();
+        this._preview?.clear();
+        this._preview = null;
         this._effects?.destroy();
         this._effects = null;
         this._indicator?.destroy();

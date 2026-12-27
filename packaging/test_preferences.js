@@ -105,7 +105,7 @@ if [ "$1" = folder-check ]; then
     exit $?
 fi
 if [ "$1" = doctor ]; then
-    echo '{"version":"0.8.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"smartCards":true,"printing":true,"entra":false,"debug":"never-print"}'
+    echo '{"version":"0.9.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"smartCards":true,"printing":true,"entra":false,"debug":"never-print"}'
     exit 0
 fi
 case "$2" in
@@ -142,6 +142,8 @@ esac
     settings.set_string('rdp-user', 'user@example.invalid');
     window.set_visible_page(page('Home'));
     assert(button(window, 'Connect VPN + RDP')?.sensitive, 'Missing combined action');
+    const preview = row('Preview desktop in the top bar');
+    assert(!preview.active, 'Desktop preview must be opt-in');
     const profiles = row('Connection profile');
     const cancel = new Gio.Cancellable();
     assert(profiles.selected_item.string === 'Default', 'Existing settings lost on upgrade');
@@ -187,6 +189,8 @@ esac
     await rejected('add', 'default');
     await rejected('rename', ' ');
     settings.set_string('host', 'lab.invalid');
+    external.set_boolean('desktop-preview', true);
+    assert(preview.active, 'Preview switch did not follow the panel');
     assert(!files.visible && clipboard.selected === 0, 'Clipboard enabled on a blank profile');
     clipboard.selected = 2;
     assert(sharing().clipboardDirection === 'local' && !files.active, 'Wrong clipboard defaults');
@@ -220,6 +224,7 @@ esac
     }
     assert(sharing().smartCards && !sharing().securityKeys && sharing().clipboardFiles, 'Sharing settings lost');
     await change('duplicate', 'Copy');
+    assert(!preview.active && !settings.get_boolean('desktop-preview'), 'Copy inherited desktop preview');
     assert(!sharing().clipboard && !sharing().smartCards && !sharing().camera && !sharing().printers &&
         !sharing().microphone && !sharing().sharedFolder, 'Copy inherited sharing permissions');
     assert(settings.get_string('host') === 'lab.invalid', 'Copy missing target');
@@ -230,6 +235,7 @@ esac
         'Existing profile missing after restore');
     profiles.selected = 1;
     await waitFor(() => settings.get_string('connection-name') === 'Lab' && profiles.sensitive, 'Profile selector failed');
+    assert(preview.active, 'Profile switch lost desktop preview');
     assert(files.active && clipboard.selected === 2 && authDevices.selected === 2 &&
         row('Share cameras').active && row('Share printers').active && row('Share microphone').active &&
         row('Shared folder').subtitle === directory, 'Profile switch did not restore devices');
@@ -245,6 +251,7 @@ esac
     assert(profiles.sensitive, 'Revert failed to enable profiles');
     await change('remove');
     await rejected('remove');
+    assert(!preview.active, 'Default inherited desktop preview');
     assert(external.get_string('profile') === profile && profiles.selected_item.string === 'Default',
         'Original OpenVPN file not restored');
     await change('rename', 'Private label');
@@ -257,7 +264,7 @@ esac
     await waitFor(() => !window.visible_dialog, 'Report did not close');
     const report = await new Promise(resolve => window.get_clipboard().read_text_async(null,
         (clipboard, result) => resolve(clipboard.read_text_finish(result))));
-    assert(report.startsWith('VPN Remote Desktop 0.8.0') && report.includes('OK · FreeRDP'), 'Missing check results');
+    assert(report.startsWith('VPN Remote Desktop 0.9.0') && report.includes('OK · FreeRDP'), 'Missing check results');
     for (const secret of ['never-print', 'first.example.invalid', 'user@example.invalid', profile, 'Private label'])
         assert(!report.includes(secret), 'Private data in report');
     const unavailable = checkResults({...configFrom(settings), printers: true, sharedFolder: directory},

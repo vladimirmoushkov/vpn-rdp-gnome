@@ -17,6 +17,7 @@ The selected connection uses the original GSettings keys. `extension/profiles.js
 - Keep imported profiles temporary and private. Limit routing to configured destination prefixes, ignore VPN-pushed DNS and routes, and check IPv4 and IPv6 tunnel routes before launching FreeRDP.
 - Keep certificate verification enabled and preserve the distinction between the RDP hostname used for identity and the IP used for routing. Keep credentials and complete OAuth callback URLs out of arguments and logs.
 - Keep per-profile sharing opt-in. Match `sharingFrom()` to `src/sharing.rs` and keep redirection out of certificate probes. Use temporary folders in tests.
+- Keep desktop preview opt-in per profile. Mirror only the tracked signed-in window in the open Shell menu. Never store frames or send them over D-Bus.
 - Require a user action for a new RDP sign-in. Closing RDP leaves the VPN up, and VPN recovery or wake can preserve a surviving session on the same tunnel.
 - Use synthetic fixtures for profiles and credentials. Live tunnel, GNOME window, and sign-in checks require a configured test session. Use a temporary staging root for package checks.
 
@@ -29,11 +30,12 @@ cargo test --locked
 python3 -B packaging/test_hosts.py
 python3 -B packaging/test_certificate_renewal.py
 xvfb-run -a gjs -m packaging/test_preferences.js
+bash packaging/test_preview.sh
 glib-compile-schemas --strict --dry-run extension/schemas
 desktop-file-validate packaging/*.desktop
 ```
 
-The Rust network tests use Linux netlink and loopback TCP. The preferences test uses a private D-Bus service, in-memory GSettings and a simulated keyring. The Entra tests use a temporary Unix socket and the patched FreeRDP source. With a copy of the pinned archive in the project root, run the Entra tests using a fresh temporary directory.
+The Rust network tests use Linux netlink and loopback TCP. The preferences test uses a private D-Bus service, in-memory GSettings and a simulated keyring. The preview test needs GNOME Shell 51 and launches its own headless Wayland session with a synthetic GTK window. The Entra tests use a temporary Unix socket and the patched FreeRDP source. With a copy of the pinned archive in the project root, run the Entra tests using a fresh temporary directory.
 
 ```sh
 scratch=$(mktemp -d)

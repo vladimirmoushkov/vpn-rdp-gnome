@@ -45,7 +45,8 @@ function control(icon, action, label) {
 }
 
 export class WindowEffects {
-    constructor(settings) {
+    constructor(settings, windowChanged) {
+        this._windowChanged = windowChanged;
         this._settings = settings;
         this._pid = 0;
         this._bindings = new Set();
@@ -79,6 +80,10 @@ export class WindowEffects {
     setPid(pid) {
         this._pid = pid;
         this._pickWindow();
+    }
+
+    get desktopActor() {
+        return this._isDesktopWindow(this._window) ? this._window.get_compositor_private() : null;
     }
 
     showDesktop(toggleFullscreen = false) {
@@ -144,6 +149,7 @@ export class WindowEffects {
                 this._workspaceToReturnTo()?.activate(global.get_current_time());
             this._detachWindow();
         }));
+        this._windowChanged();
         if (selected.is_fullscreen()) this._fullscreenChanged();
         this._update();
     }
@@ -360,6 +366,7 @@ export class WindowEffects {
         for (const id of this._windowSignals) this._window.disconnect(id);
         this._windowSignals = [];
         this._window = null;
+        this._windowChanged();
         this._desktopWorkspace = this._returnWorkspace = null;
         this._glow?.destroy();
         this._controls?.destroy();

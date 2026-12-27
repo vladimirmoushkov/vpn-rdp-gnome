@@ -16,3 +16,12 @@
   background-color: rgba(129, 198, 255, 0.25);
 }
 
+.vpn-rdp-preview {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.vpn-rdp-preview-frame {
+  background-color: rgba(0, 0, 0, 0.72);
+  border-radius: 6px;
+}

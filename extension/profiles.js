@@ -35,17 +35,17 @@ function hasDrafts(cancel) {
 
 // The selected profile stays in the original keys, so existing installations,
 // autostart and live settings bindings need no migration. Only inactive
-// profiles have snapshots. Window effects and keyboard shortcuts are global.
-const sharingKeys = [
+// profiles have snapshots. Glow, full-screen controls and keyboard shortcuts are global.
+const optInKeys = [
     'clipboard', 'security-keys', 'clipboard-mode', 'clipboard-files', 'auth-devices',
-    'microphone', 'camera', 'printers', 'shared-folder',
+    'microphone', 'camera', 'printers', 'shared-folder', 'desktop-preview',
 ];
 const keys = [
     'profile', 'routes', 'vpn-subnet', 'vpn-user', 'use-keyring', 'totp-mode',
     'start-with-session', 'recover-vpn', 'resume-vpn',
     'host', 'desktop-ip', 'address-saved', 'port', 'rdp-user', 'auth',
     'reuse-entra-session', 'review-certificate', 'fullscreen', 'multimon',
-    'audio-mode', ...sharingKeys,
+    'audio-mode', ...optInKeys,
 ];
 
 function inactive(settings) {
@@ -101,8 +101,8 @@ export async function changeProfile(settings, action, name, cancel, canChange = 
         if (action !== 'remove') saved.set(current, original);
         saved.delete(name);
         for (const key of keys) {
-            // A copy may be used for a different computer. Require fresh sharing choices.
-            const reset = action === 'duplicate' && sharingKeys.includes(key);
+            // A copy may be used for a different computer. Require fresh consent.
+            const reset = action === 'duplicate' && optInKeys.includes(key);
             write(key, (!reset && next?.[key]) || settings.get_default_value(key));
         }
         write('saved-connections', new GLib.Variant('a(sa{sv})', [...saved]));

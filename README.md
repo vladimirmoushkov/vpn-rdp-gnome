@@ -42,7 +42,7 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 
 Your existing settings appear as **Default**. On **Home**, use the menu beside **Connection profile** to add a blank profile, duplicate the current one, rename it or remove it. Select a profile on Home or in the top-bar menu. Finish pending edits and disconnect the VPN before switching. Switching profiles never starts a connection.
 
-Each profile remembers its OpenVPN file, VPN and desktop settings, display mode, device sharing, startup and recovery choices. Only the selected profile can start at login. Window effects and shortcuts are shared. Removing a profile keeps the original OpenVPN file, system host mappings and GNOME Keyring entries. Profiles using the same OpenVPN file share its TOTP seed and use the same saved password when the VPN username matches.
+Each profile remembers its OpenVPN file, VPN and desktop settings, display mode, device sharing, startup and recovery choices. Only the selected profile can start at login. Window glow, full-screen controls and shortcuts are shared. Removing a profile keeps the original OpenVPN file, system host mappings and GNOME Keyring entries. Profiles using the same OpenVPN file share its TOTP seed and use the same saved password when the VPN username matches.
 
 Choose **Check setup** on Home to check the session service, saved desktop settings, OpenVPN file readability, NetworkManager, default routing, FreeRDP and, when selected, Microsoft Entra support. These local checks leave the connection state alone. They cannot confirm that a VPN server or Windows PC is reachable. **Copy report** copies the app version and check results with troubleshooting hints. It omits names, addresses, paths, credentials and raw logs. For machine-readable dependency checks, run `vpn-rdp-gnome doctor --json`.
 
@@ -65,6 +65,14 @@ New profiles start with sharing off. Duplicate profiles retain audio playback pr
 4. On **Home** or in the top-bar menu, choose **Connect VPN + RDP**. If the VPN is already up, choose **Connect RDP**. Choose **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
 
 **Home** and the top-bar menu show the VPN duration and desktop state separately. With the Shell extension enabled, **Show desktop** brings the existing window forward, including from another workspace, without signing in again. The menu also lets you toggle full screen. **Disconnect RDP** keeps the VPN connected. **Disconnect VPN** asks for confirmation if it would also close the desktop or interrupt its sign-in.
+
+### Desktop preview (0.9.0 development)
+
+After Windows sign-in, open the top-bar menu and turn on **Desktop preview**. Select the live preview to bring the existing window forward. You can also change this under **Remote Desktop → Window effects → Preview desktop in the top bar**. The choice takes effect immediately and starts off for each profile, including duplicates.
+
+The preview appears only while the menu is open and FreeRDP has reported a successful Windows sign-in. If the server does not report sign-in, use **Show desktop**. A minimized window may show its last frame until restored.
+
+GNOME mirrors the window locally without saving images. Anyone who can see your screen, including during screen sharing, can see the preview while the menu is open.
 
 ### VPN sign-in
 
@@ -127,4 +135,4 @@ The release workflow uses `bash packaging/build-release.sh arch /path/to/output`
 
 The `vpn-check` CLI subcommand can test a temporary connection and launch FreeRDP without the GNOME panel. Run `vpn-rdp-gnome vpn-check --help` for the options. If testing from a sandbox, set `VPN_RDP_RUNTIME_DIR` to a private directory visible to both the program and NetworkManager. In a regular graphical session it uses `$XDG_RUNTIME_DIR`.
 
-An embedded live desktop preview is follow-up work.
+On GNOME Shell 51, run `bash packaging/test_preview.sh` to test the top-bar preview with a synthetic window, private session bus and virtual monitor.
