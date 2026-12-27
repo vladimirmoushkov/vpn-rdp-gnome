@@ -3,10 +3,11 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 import Pango from 'gi://Pango';
+import {addSharingPage} from './sharing-page.js';
 import {showChecks} from './diagnostics.js';
 import {changeProfile, draftGuard, profileNameIssue, profileNames} from './profiles.js';
 import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, request,
-    sessionView, shellName, showDesktop, watchSession} from './connection.js';
+    sessionView, sharingSummary, shellName, showDesktop, watchSession} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -256,10 +257,13 @@ function profileGroup(page, settings, window, cancel) {
             menu.popdown();
             const original = selected;
             const deleting = action === 'remove';
+            const instruction = action === 'duplicate' ?
+                'Choose a unique name. Clipboard, folder and device sharing will start off.' :
+                'Choose a unique name for this connection.';
             const dialog = new Adw.AlertDialog({heading: deleting ? 'Remove this profile?' : label,
                 body: deleting ? 'Only the saved settings for “' + original +
                     '” will be removed. The OpenVPN file and keyring entries will stay.' :
-                    'Choose a unique name for this connection.', body_use_markup: false,
+                    instruction, body_use_markup: false,
                 close_response: 'cancel', default_response: deleting ? 'cancel' : 'apply'});
             dialog.add_response('cancel', 'Cancel');
             dialog.add_response('apply', deleting ? 'Remove' : 'Save');
@@ -273,7 +277,7 @@ function profileGroup(page, settings, window, cancel) {
                 const validate = () => {
                     const issue = profileNameIssue(settings, input.text, action === 'rename');
                     dialog.set_response_enabled('apply', !issue);
-                    dialog.body = issue && input.text ? issue : 'Choose a unique name for this connection.';
+                    dialog.body = issue && input.text ? issue : instruction;
                 };
                 input.connect('changed', validate);
                 validate();
@@ -378,12 +382,20 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
     rdpRow.add_suffix(closeButton);
     actions.add(vpnRow);
     actions.add(rdpRow);
+    const sharing = new Adw.ActionRow({title: 'Sharing on next connection', activatable: true});
+    sharing.add_prefix(new Gtk.Image({icon_name: 'folder-publicshare-symbolic'}));
+    sharing.add_suffix(new Gtk.Image({icon_name: 'go-next-symbolic'}));
+    sharing.connect('activated', () => window.set_visible_page_name('sharing'));
     page.add(actions);
+    const nextSession = new Adw.PreferencesGroup();
+    nextSession.add(sharing);
+    page.add(nextSession);
     const feedback = new Adw.PreferencesGroup();
     const message = new Gtk.Label({wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, xalign: 0, selectable: true});
     feedback.add(message);
     const checks = button('Check setup', () => showChecks(window, settings,
-        () => runHelper([binary, 'doctor', '--json'])));
+        () => runHelper([binary, 'doctor', '--json']),
+        path => runHelper([binary, 'folder-check', '--', path])));
     checks.halign = Gtk.Align.CENTER;
     checks.margin_top = 8;
     checks.add_css_class('flat');
@@ -426,6 +438,8 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
             target ? `${auth} · ${display}` : 'Connect to your Windows desktop over a private VPN.';
         vpnRow.subtitle = view.vpnText;
         rdpRow.subtitle = view.rdpText;
+        sharing.subtitle = sharingSummary(config);
+        nextSession.visible = Boolean(sharing.subtitle) && canLaunch;
         vpnButton.visible = connected || (state.vpn === 'off' && !launchIssue('Connect', config));
         vpnButton.label = connected ? 'Disconnect VPN' : 'Connect VPN';
         closeButton.visible = connected && active;
@@ -665,6 +679,8 @@ function credential(group, settings, window, binary, {kind, algorithm, period}, 
 }
 
 export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gnome') {
+    // Keep all four page titles visible at the initial size.
+    window.default_width = Math.max(window.default_width, 780);
     const home = new Adw.PreferencesPage({title: 'Home', icon_name: 'go-home-symbolic'});
     window.add(home);
     const desktop = new Adw.PreferencesPage({title: 'Remote Desktop', icon_name: 'video-display-symbolic'});
@@ -781,13 +797,12 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     toggle(target, settings, 'review-certificate', 'Review unknown or changed certificates',
         'Trust a certificate only after checking its fingerprint. An accepted certificate is saved for this host.');
 
-    const controls = new Adw.PreferencesGroup({title: 'Display and redirection'});
+    const controls = new Adw.PreferencesGroup({title: 'Display'});
     desktop.add(controls);
     toggle(controls, settings, 'fullscreen', 'Open in full screen',
         'Starts in full screen until you switch to windowed mode. GNOME remembers your last choice.');
     toggle(controls, settings, 'multimon', 'Use multiple monitors');
-    toggle(controls, settings, 'clipboard', 'Share clipboard');
-    toggle(controls, settings, 'security-keys', 'Share security keys and smart cards');
+    addSharingPage(window, settings, path => runHelper([binary, 'folder-check', '--', path]));
     const appearance = new Adw.PreferencesGroup({title: 'Window effects'});
     desktop.add(appearance);
     toggle(appearance, settings, 'window-glow', 'Glow around windowed Remote Desktop');

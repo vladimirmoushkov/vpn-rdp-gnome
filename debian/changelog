@@ -1,3 +1,12 @@
+vpn-rdp-gnome (0.8.0~ubuntu26.10) UNRELEASED; urgency=medium
+
+  * Add per-profile Sharing controls for clipboard direction, files, audio,
+    microphones, cameras, printers, smart cards and security keys.
+  * Confirm folder access, summarize sharing before connection and extend
+    local setup checks for folder and device support.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Sun, 27 Dec 2026 20:45:00 +0200
+
 vpn-rdp-gnome (0.7.0~ubuntu26.10) stonking; urgency=medium
 
   * Manage named connections from Home and switch from the top bar.

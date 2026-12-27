@@ -16,6 +16,7 @@ The selected connection uses the original GSettings keys. `extension/profiles.js
 
 - Keep imported profiles temporary and private. Limit routing to configured destination prefixes, ignore VPN-pushed DNS and routes, and check IPv4 and IPv6 tunnel routes before launching FreeRDP.
 - Keep certificate verification enabled and preserve the distinction between the RDP hostname used for identity and the IP used for routing. Keep credentials and complete OAuth callback URLs out of arguments and logs.
+- Keep per-profile sharing opt-in. Match `sharingFrom()` to `src/sharing.rs` and keep redirection out of certificate probes. Use temporary folders in tests.
 - Require a user action for a new RDP sign-in. Closing RDP leaves the VPN up, and VPN recovery or wake can preserve a surviving session on the same tunnel.
 - Use synthetic fixtures for profiles and credentials. Live tunnel, GNOME window, and sign-in checks require a configured test session. Use a temporary staging root for package checks.
 

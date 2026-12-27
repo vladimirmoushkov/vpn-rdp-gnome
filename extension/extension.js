@@ -8,7 +8,7 @@ import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {configFrom, connectionIssue, desktopConfigFrom, exportDesktopControl,
-    request, sessionView, watchSession} from './connection.js';
+    request, sessionView, sharingSummary, watchSession} from './connection.js';
 import {changeProfile, profileNames} from './profiles.js';
 import {WindowEffects} from './window-effects.js';
 
@@ -34,6 +34,7 @@ export default class VpnRdpGnome extends Extension {
         this._target.label.add_style_class_name('heading');
         this._status = infoRow(menu);
         this._message = infoRow(menu);
+        this._sharing = infoRow(menu);
         this._profiles = new PopupMenu.PopupSubMenuMenuItem('Profile', false);
         this._profiles.label.set_width(265);
         menu.addMenuItem(this._profiles);
@@ -139,7 +140,10 @@ export default class VpnRdpGnome extends Extension {
         const {vpn} = this._state;
         this._profiles.setSensitive(vpn === 'off');
         const issue = canLaunch && connectionIssue(view.method, config);
+        const sharing = canLaunch && !issue ? sharingSummary(config) : '';
         const updates = [
+            [this._sharing, 'visible', Boolean(sharing)],
+            [this._sharing.label, 'text', sharing ? 'Next RDP session · ' + sharing : ''],
             [this._icon, 'icon_name', connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic'],
             [this._target.label, 'text', view.target || 'VPN Remote Desktop'],
             [this._status.label, 'text', `VPN · ${view.vpnText}\nRDP · ${view.rdpText}`],

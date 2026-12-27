@@ -100,8 +100,12 @@ async function checkPreferences(window) {
     const external = new Gio.Settings({settings_schema: settings.settings_schema});
     GLib.file_set_contents(profile, '');
     GLib.file_set_contents(helper, `#!/bin/sh
+if [ "$1" = folder-check ]; then
+    test "$2" = -- && test "$3" = "${directory}"
+    exit $?
+fi
 if [ "$1" = doctor ]; then
-    echo '{"version":"0.7.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"entra":false,"debug":"never-print"}'
+    echo '{"version":"0.8.0","networkManager":true,"defaultRoute":true,"freeRdp":true,"smartCards":true,"printing":true,"entra":false,"debug":"never-print"}'
     exit 0
 fi
 case "$2" in
@@ -150,7 +154,21 @@ esac
         }
         throw new Error('Invalid profile change accepted');
     }
+    const sharing = () => configFrom(settings);
+    const clipboard = row('Clipboard');
+    const files = row('Copy files via clipboard');
+    const authDevices = row('Authentication devices');
+    assert(!sharing().clipboard && !sharing().smartCards && !sharing().camera &&
+        !sharing().microphone && !sharing().printers && !sharing().sharedFolder, 'New sharing must be opt-in');
     settings.set_boolean('clipboard', true);
+    settings.set_boolean('security-keys', true);
+    assert(clipboard.selected === 1 && files.active && authDevices.selected === 3 &&
+        sharing().smartCards && sharing().securityKeys, 'Older profile sharing choices lost');
+    row('Sharing on next connection').emit('activated');
+    assert(window.get_visible_page() === page('Sharing'), 'Home shortcut did not open Sharing');
+    files.active = false;
+    assert(!sharing().clipboardFiles && sharing().clipboard, 'Cannot opt out of legacy file transfers');
+    window.set_visible_page(page('Home'));
     settings.set_boolean('window-glow', false);
     const manage = [...widgets(profiles)].find(w => w instanceof Gtk.MenuButton);
     manage.popup();
@@ -169,7 +187,41 @@ esac
     await rejected('add', 'default');
     await rejected('rename', ' ');
     settings.set_string('host', 'lab.invalid');
+    assert(!files.visible && clipboard.selected === 0, 'Clipboard enabled on a blank profile');
+    clipboard.selected = 2;
+    assert(sharing().clipboardDirection === 'local' && !files.active, 'Wrong clipboard defaults');
+    files.active = true;
+    authDevices.selected = 2;
+    row('Share microphone').active = true;
+    row('Share cameras').active = true;
+    row('Share printers').active = true;
+    // Replace the native picker in this isolated process. Exercise the real
+    // confirmation dialog without invoking a desktop portal or touching files.
+    const picker = Gtk.FileDialog.prototype;
+    const select = picker.select_folder;
+    const finish = picker.select_folder_finish;
+    try {
+        picker.select_folder = function (_window, _cancel, callback) { callback(this, null); };
+        picker.select_folder_finish = () => Gio.File.new_for_path(directory);
+        const choose = button(row('Shared folder'), 'Choose…');
+        for (const response of ['Cancel', 'Share folder']) {
+            choose.emit('clicked');
+            await waitFor(() => window.visible_dialog?.heading === 'Share this folder with Windows?',
+                'Folder sharing did not ask for confirmation');
+            assert(!sharing().sharedFolder, 'Folder shared before confirmation');
+            button(window.visible_dialog, response).emit('clicked');
+            await waitFor(() => !window.visible_dialog, 'Folder dialog stayed open');
+            assert(sharing().sharedFolder === (response === 'Cancel' ? '' : directory),
+                'Unexpected folder sharing choice');
+        }
+    } finally {
+        picker.select_folder = select;
+        picker.select_folder_finish = finish;
+    }
+    assert(sharing().smartCards && !sharing().securityKeys && sharing().clipboardFiles, 'Sharing settings lost');
     await change('duplicate', 'Copy');
+    assert(!sharing().clipboard && !sharing().smartCards && !sharing().camera && !sharing().printers &&
+        !sharing().microphone && !sharing().sharedFolder, 'Copy inherited sharing permissions');
     assert(settings.get_string('host') === 'lab.invalid', 'Copy missing target');
     await change('rename', 'Test');
     await change('remove');
@@ -178,6 +230,12 @@ esac
         'Existing profile missing after restore');
     profiles.selected = 1;
     await waitFor(() => settings.get_string('connection-name') === 'Lab' && profiles.sensitive, 'Profile selector failed');
+    assert(files.active && clipboard.selected === 2 && authDevices.selected === 2 &&
+        row('Share cameras').active && row('Share printers').active && row('Share microphone').active &&
+        row('Shared folder').subtitle === directory, 'Profile switch did not restore devices');
+    const clearFolder = [...widgets(row('Shared folder'))].find(w => w.tooltip_text === 'Stop sharing folder');
+    clearFolder.emit('clicked');
+    assert(!sharing().sharedFolder && !clearFolder.visible, 'Folder remained shared');
     assert(row('Desktop hostname').text === 'lab.invalid', 'Profile address stayed stale');
     row('Desktop hostname').text = 'draft.invalid';
     assert(!profiles.sensitive, 'Profile change enabled during an address edit');
@@ -199,9 +257,14 @@ esac
     await waitFor(() => !window.visible_dialog, 'Report did not close');
     const report = await new Promise(resolve => window.get_clipboard().read_text_async(null,
         (clipboard, result) => resolve(clipboard.read_text_finish(result))));
-    assert(report.startsWith('VPN Remote Desktop 0.7.0') && report.includes('OK · FreeRDP'), 'Missing check results');
+    assert(report.startsWith('VPN Remote Desktop 0.8.0') && report.includes('OK · FreeRDP'), 'Missing check results');
     for (const secret of ['never-print', 'first.example.invalid', 'user@example.invalid', profile, 'Private label'])
         assert(!report.includes(secret), 'Private data in report');
+    const unavailable = checkResults({...configFrom(settings), printers: true, sharedFolder: directory},
+        null, false, {printing: false, smartCards: false}, false);
+    assert(unavailable.report.includes('Check · Shared folder') && !unavailable.report.includes(directory) &&
+        unavailable.report.includes('Check · Printers') && unavailable.report.includes('Check · Smart cards'),
+        'Device checks were missing or exposed the folder path');
     const failed = checkResults({...configFrom(settings), auth: 'entra'}, null, false,
         {version: 'invalid-path', freeRdp: true, entra: false});
     assert(failed.report.includes('Check · Microsoft Entra') && !failed.report.includes('invalid-path'),
@@ -221,6 +284,16 @@ esac
     assert(row('RDP port').value === 3399, 'Stale RDP port');
     assert(row('Sign-in method').selected === 1 && row('Reuse Microsoft sign-in').visible, 'Stale sign-in method');
 
+    assert(!sharing().clipboardFiles && authDevices.selected === 3, 'Existing profile changed on switch');
+    window.set_visible_page(page('Sharing'));
+    external.set_string('audio-mode', 'redirect');
+    row('Share microphone').active = true;
+    row('Share printers').active = true;
+    clipboard.selected = 3;
+    authDevices.selected = 1;
+    assert(row('Windows audio').selected === 1, 'External audio setting did not sync');
+    window.set_visible_page(page('Home'));
+    assert(row('Sharing on next connection').subtitle.includes('microphone'), 'Home does not show the sharing choices');
     row('Desktop hostname').text = 'second.example.invalid';
     assert(!connect.sensitive, 'Connect RDP could launch the previous hostname');
     assert(button(window, 'Disconnect VPN').sensitive, 'Editing the address disabled Disconnect VPN');
@@ -231,6 +304,10 @@ esac
     assert(launches.length === 1 && launches[0].host === 'second.example.invalid' &&
         launches[0].port === 3399 && launches[0].auth === 'entra' && launches[0].connectionName === 'Private label', 'Incorrect RDP target or settings');
 
+    assert(launches[0].microphone && !launches[0].camera && launches[0].printers &&
+        launches[0].audioMode === 'redirect' && launches[0].clipboardDirection === 'remote' &&
+        !launches[0].clipboardFiles && launches[0].securityKeys && !launches[0].smartCards,
+        'Connect RDP did not use the latest sharing settings');
     update('connected', 'opening', 'Signing in…', false, 0, 3900, 'second.example.invalid:3399');
     await waitFor(() => button(window, 'Cancel RDP sign-in')?.sensitive, 'Missing RDP cancellation');
     update('connected', 'signed-in', 'Remote Desktop signed in', false, 42, 3901, 'second.example.invalid:3399');

@@ -24,6 +24,20 @@
     <key name="multimon" type="b"><default>false</default></key>
     <key name="clipboard" type="b"><default>false</default></key>
     <key name="security-keys" type="b"><default>false</default></key>
+    <key name="clipboard-mode" type="s"><default>'legacy'</default><choices>
+      <choice value="legacy"/><choice value="off"/><choice value="all"/><choice value="local"/><choice value="remote"/>
+    </choices></key>
+    <key name="clipboard-files" type="b"><default>false</default></key>
+    <key name="auth-devices" type="s"><default>'legacy'</default><choices>
+      <choice value="legacy"/><choice value="off"/><choice value="keys"/><choice value="cards"/><choice value="both"/>
+    </choices></key>
+    <key name="audio-mode" type="s"><default>'none'</default><choices>
+      <choice value="none"/><choice value="redirect"/><choice value="server"/>
+    </choices></key>
+    <key name="microphone" type="b"><default>false</default></key>
+    <key name="camera" type="b"><default>false</default></key>
+    <key name="printers" type="b"><default>false</default></key>
+    <key name="shared-folder" type="s"><default>''</default></key>
     <key name="window-glow" type="b"><default>true</default></key>
     <key name="fullscreen-glow" type="b"><default>true</default></key>
     <key name="fullscreen-controls" type="b"><default>true</default></key>

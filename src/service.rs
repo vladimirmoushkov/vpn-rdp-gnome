@@ -82,8 +82,8 @@ struct DesktopSettings {
     #[serde(default = "enabled_by_default")]
     open_fullscreen: bool,
     multimon: bool,
-    clipboard: bool,
-    security_keys: bool,
+    #[serde(flatten)]
+    sharing: crate::sharing::Sharing,
     /// Monitor scale the session runs on; XWayland windows are sized in
     /// native pixels, so the windowed default scales with the desktop.
     #[serde(default)]
@@ -574,6 +574,9 @@ mod target_tests {
                     "multimon": true,
                     "clipboard": true,
                     "securityKeys": true,
+                    "smartCards": false,
+                    "audioMode": "redirect",
+                    "microphone": true,
                 })
                 .to_string(),
             )
@@ -585,7 +588,15 @@ mod target_tests {
         assert_eq!(settings.rdp_user, "new-user@example.invalid");
         assert!(matches!(settings.auth, RdpAuth::Entra));
         assert!(settings.reuse_entra_session && settings.review_certificate);
-        assert!(settings.multimon && settings.clipboard && settings.security_keys);
+        assert!(settings.multimon);
+        let mut command = Command::new("freerdp");
+        settings.sharing.apply(&mut command).unwrap();
+        assert!(command.get_args().eq([
+            "/clipboard:direction-to:all,files-to:all",
+            "/tune:FreeRDP_RedirectWebAuthN:TRUE",
+            "/audio-mode:redirect",
+            "/microphone"
+        ]));
         assert!(!settings.open_fullscreen);
         assert_eq!(settings.window_scale, Some(1.5));
         let target = settings
@@ -2065,12 +2076,7 @@ fn open_desktop(
         if settings.multimon {
             command.arg("/multimon");
         }
-        if settings.clipboard {
-            command.arg("+clipboard");
-        }
-        if settings.security_keys {
-            command.args(["/tune:FreeRDP_RedirectWebAuthN:TRUE", "/smartcard"]);
-        }
+        settings.sharing.apply(&mut command)?;
     }
     // WinPR logs to stdout. Make progress available before the pipe buffer fills.
     // Keep raw output private and publish only fixed events.

@@ -21,7 +21,7 @@ function readableProfile(path, cancel) {
 
 // Build both the screen and clipboard report from a fixed vocabulary. Never
 // include subprocess logs, profile names, paths, server addresses or raw errors.
-export function checkResults(config, session, readable, local) {
+export function checkResults(config, session, readable, local, folderReady) {
     const rows = [];
     function check(title, ok, help) {
         rows.push({title, ok: ok === true, help: ok === true ? '' : help});
@@ -30,10 +30,16 @@ export function checkResults(config, session, readable, local) {
     check('OpenVPN file', readable, 'Choose a readable .ovpn file on the VPN tab.');
     const issue = connectionIssue('OpenDesktopWithSettings', config);
     check('Desktop settings', !issue, issue);
+    if (config.sharedFolder)
+        check('Shared folder', folderReady, 'Choose an available folder or stop sharing it on the Sharing tab.');
     if (local) {
         check('NetworkManager', local.networkManager, 'Start NetworkManager and check that nmcli is installed.');
         check('Default route', local.defaultRoute, 'Check your network connection and the ip command.');
         check('FreeRDP', local.freeRdp, 'Install FreeRDP 3.33.1 or later in the 3.x series.');
+        if (config.printers)
+            check('Printers', local.printing, 'Use a FreeRDP build with CUPS support.');
+        if (config.smartCards)
+            check('Smart cards', local.smartCards, 'Use a FreeRDP build with PC/SC support.');
         if (config.auth === 'entra')
             check('Microsoft Entra', local.entra, 'Install FreeRDP with Entra support and a browser helper.');
     } else {
@@ -47,7 +53,7 @@ export function checkResults(config, session, readable, local) {
     return {rows, report};
 }
 
-export function showChecks(window, settings, doctor) {
+export function showChecks(window, settings, doctor, checkFolder) {
     const dialog = new Adw.AlertDialog({heading: 'Connection checks', body: 'Checking saved settings and local dependencies…',
         close_response: 'close', default_response: 'close'});
     const cancel = new Gio.Cancellable();
@@ -66,17 +72,19 @@ export function showChecks(window, settings, doctor) {
 
     async function run() {
         const config = configFrom(settings);
-        const [session, readable, local] = await Promise.all([
+        const [session, readable, local, folderReady] = await Promise.all([
             readSession(cancel).catch(() => null),
             readableProfile(config.profile, cancel),
             Promise.resolve().then(doctor).then(JSON.parse).catch(() => null),
+            config.sharedFolder ? Promise.resolve().then(() => checkFolder(config.sharedFolder))
+                .then(() => true).catch(() => false) : false,
         ]);
         if (cancel.is_cancelled()) return;
         if (settings.get_string('connection-name') !== config.connectionName) {
             dialog.body = 'The selected profile changed. Close this dialog and check the new profile.';
             return;
         }
-        const results = checkResults(config, session, readable, local);
+        const results = checkResults(config, session, readable, local, folderReady);
         // Put actionable items above the fold, including Entra on smaller screens.
         results.rows.sort((a, b) => Number(a.ok) - Number(b.ok));
         const list = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.NONE, css_classes: ['boxed-list']});

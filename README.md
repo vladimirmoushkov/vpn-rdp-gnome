@@ -38,7 +38,7 @@ gnome-extensions enable vpn-rdp-gnome@vladimirmoushkov.github.io
 
 If GNOME has not discovered the system extension yet, log out and back in, then run the enable command. Open the VPN icon in the top bar and choose **Preferences**, or press **Super** and search for **VPN Remote Desktop**. The app-menu launcher provides the same settings and can connect the VPN while the extension is disabled.
 
-## Profiles and diagnostics in 0.7.0
+## Profiles and diagnostics
 
 Your existing settings appear as **Default**. On **Home**, use the menu beside **Connection profile** to add a blank profile, duplicate the current one, rename it or remove it. Select a profile on Home or in the top-bar menu. Finish pending edits and disconnect the VPN before switching. Switching profiles never starts a connection.
 
@@ -46,11 +46,22 @@ Each profile remembers its OpenVPN file, VPN and desktop settings, display mode,
 
 Choose **Check setup** on Home to check the session service, saved desktop settings, OpenVPN file readability, NetworkManager, default routing, FreeRDP and, when selected, Microsoft Entra support. These local checks leave the connection state alone. They cannot confirm that a VPN server or Windows PC is reachable. **Copy report** copies the app version and check results with troubleshooting hints. It omits names, addresses, paths, credentials and raw logs. For machine-readable dependency checks, run `vpn-rdp-gnome doctor --json`.
 
+## Sharing in 0.8.0 development
+
+The packages above are for [0.7.0](https://github.com/vladimirmoushkov/vpn-rdp-gnome/blob/v0.7.0/README.md#connect). On the development branch, open **Sharing** to choose what Windows can use for the selected profile. Home and the top bar summarize sharing before you connect. Changes take effect with the next **Connect RDP**. To stop sharing during a session, disconnect RDP, adjust the settings and reconnect. You can leave the VPN up.
+
+- **Clipboard** supports both directions, one direction or off. File transfers have a separate switch and follow the same direction. Profiles upgraded from 0.7.0 keep their previous clipboard behavior.
+- **Shared folder** makes one selected folder available as **Shared** in Windows Explorer under **This PC**. Windows can read, change and delete files in it. Choose a dedicated local folder, then confirm. The app rejects the filesystem root, your entire home directory, symbolic links and paths containing commas, quotes, backslashes or control characters. Use the clear button to stop sharing it on the next connection.
+- **Windows audio** can play here, stay on the remote PC or be muted. Microphone and camera sharing are separate choices.
+- **Devices** includes local printers, security keys and smart cards. The previous combined authentication switch maps to **Both** when enabled.
+
+New profiles start with sharing off. Duplicate profiles retain audio playback preferences but require new permission for clipboard, folders and local devices. Windows policy, local hardware and FreeRDP build options determine which features work. **Check setup** checks the selected folder and looks for CUPS or PC/SC support when the corresponding device is enabled.
+
 ## Connect
 
 1. On **Home**, choose **Set up VPN**. Select the original `.ovpn` file and enter the VPN username. Leave **Ask every time** selected if you use NetworkManager and a separate authenticator.
 2. On **Remote Desktop**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
-3. Choose **Classic Windows** or **Microsoft Entra**, enter your username or email and check the port. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
+3. Choose **Classic Windows** or **Microsoft Entra**, enter your username or email and check the port. Choose your display mode and review the **Sharing** tab before connecting.
 4. On **Home** or in the top-bar menu, choose **Connect VPN + RDP**. If the VPN is already up, choose **Connect RDP**. Choose **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
 
 **Home** and the top-bar menu show the VPN duration and desktop state separately. With the Shell extension enabled, **Show desktop** brings the existing window forward, including from another workspace, without signing in again. The menu also lets you toggle full screen. **Disconnect RDP** keeps the VPN connected. **Disconnect VPN** asks for confirmation if it would also close the desktop or interrupt its sign-in.
@@ -116,4 +127,4 @@ The release workflow uses `bash packaging/build-release.sh arch /path/to/output`
 
 The `vpn-check` CLI subcommand can test a temporary connection and launch FreeRDP without the GNOME panel. Run `vpn-rdp-gnome vpn-check --help` for the options. If testing from a sandbox, set `VPN_RDP_RUNTIME_DIR` to a private directory visible to both the program and NetworkManager. In a regular graphical session it uses `$XDG_RUNTIME_DIR`.
 
-An embedded live desktop preview and additional device redirection are follow-up work.
+An embedded live desktop preview is follow-up work.

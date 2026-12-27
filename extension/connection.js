@@ -33,6 +33,43 @@ function primaryMonitorScale() {
     }
 }
 
+// The original switches included clipboard files and both authentication devices.
+// Resolve legacy values per profile, including snapshots saved by older versions.
+export function sharingFrom(settings) {
+    const mode = settings.get_string('clipboard-mode');
+    const clipboard = mode === 'legacy' ? settings.get_boolean('clipboard') : mode !== 'off';
+    const devices = settings.get_string('auth-devices');
+    const both = devices === 'legacy' ? settings.get_boolean('security-keys') : devices === 'both';
+    return {
+        clipboard,
+        clipboardDirection: mode === 'legacy' || !clipboard ? 'all' : mode,
+        clipboardFiles: clipboard && (mode === 'legacy' || settings.get_boolean('clipboard-files')),
+        securityKeys: both || devices === 'keys',
+        smartCards: both || devices === 'cards',
+        audioMode: settings.get_string('audio-mode'),
+        microphone: settings.get_boolean('microphone'),
+        camera: settings.get_boolean('camera'),
+        printers: settings.get_boolean('printers'),
+        sharedFolder: settings.get_string('shared-folder'),
+    };
+}
+
+export function sharingSummary(config) {
+    const shared = [];
+    if (config.clipboard) {
+        const direction = {all: 'both ways', local: 'to this computer', remote: 'to Windows'};
+        const contents = config.clipboardFiles ? 'clipboard and files' : 'clipboard';
+        shared.push(contents + ' ' + direction[config.clipboardDirection]);
+    }
+    if (config.sharedFolder) shared.push('folder');
+    if (config.microphone) shared.push('microphone');
+    if (config.camera) shared.push('cameras');
+    if (config.printers) shared.push('printers');
+    if (config.securityKeys) shared.push('security keys');
+    if (config.smartCards) shared.push('smart cards');
+    return shared.join(', ');
+}
+
 export function desktopConfigFrom(settings) {
     const {host, ip} = desktopAddress(settings);
     return {
@@ -47,8 +84,7 @@ export function desktopConfigFrom(settings) {
         reviewCertificate: settings.get_boolean('review-certificate'),
         openFullscreen: settings.get_boolean('fullscreen'),
         multimon: settings.get_boolean('multimon'),
-        clipboard: settings.get_boolean('clipboard'),
-        securityKeys: settings.get_boolean('security-keys'),
+        ...sharingFrom(settings),
     };
 }
 

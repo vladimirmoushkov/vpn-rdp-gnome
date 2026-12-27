@@ -3,6 +3,7 @@ mod network;
 mod profile;
 mod rdp_ui;
 mod service;
+mod sharing;
 mod vpn_sign_in;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -41,6 +42,8 @@ enum Action {
     },
     /// Validate an original .ovpn with the NetworkManager importer, without connecting.
     ImportCheck(ImportArgs),
+    /// Check a local folder for drive redirection without connecting.
+    FolderCheck { folder: String },
     /// Validate and normalize a split-tunnel route, without connecting.
     RouteCheck { subnet: String },
     /// Sign in once using a temporary split-tunnel profile and check the RDP TCP port.
@@ -208,6 +211,9 @@ fn local_checks() -> serde_json::Value {
         "networkManager": network_manager,
         "defaultRoute": routes,
         "freeRdp": client.is_ok(),
+        "printing": client.as_ref().is_ok_and(|(_, _, config)| feature(config, "WITH_CUPS")),
+        "smartCards": client.as_ref().is_ok_and(|(_, _, config)|
+            feature(config, "WITH_PCSC") || feature(config, "WITH_SMARTCARD_PCSC")),
         "entra": entra,
     })
 }
@@ -478,6 +484,7 @@ fn main() -> Result<()> {
             println!("{}", local_checks());
             Ok(())
         }
+        Action::FolderCheck { folder } => sharing::check_folder(&folder),
         Action::Serve => service::serve(),
         Action::Keyring { action } => keyring::run(action),
         Action::ImportCheck(import) => {

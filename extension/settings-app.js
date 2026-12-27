@@ -8,7 +8,7 @@ const app = new Adw.Application({application_id: 'io.github.vladimirmoushkov.Vpn
 app.connect('activate', () => {
     const settings = bundledSettings(import.meta.url);
     const window = new Adw.PreferencesWindow({application: app, title: 'VPN Remote Desktop',
-        default_width: 650, default_height: 730});
+        default_height: 730});
     buildPreferences(window, settings, ARGV[0]);
     window.present();
 });
