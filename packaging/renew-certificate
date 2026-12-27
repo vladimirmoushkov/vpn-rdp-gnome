@@ -53,8 +53,8 @@ def openssl(*args, data=None):
     ).stdout
 
 
-def key_and_names(pem):
-    return openssl("x509", "-noout", "-pubkey", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
+def names(pem):
+    return openssl("x509", "-noout", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
 
 
 def remember_renewal(saved, original, host, certificate, fingerprint):
@@ -63,7 +63,13 @@ def remember_renewal(saved, original, host, certificate, fingerprint):
     if not certificate or hashlib.sha256(certificate).hexdigest() != observed:
         return False
     renewal = ssl.DER_cert_to_PEM_cert(certificate).encode("ascii")
-    if key_and_names(original) != key_and_names(renewal):
+    # Microsoft re-issues Entra device certificates with a fresh key roughly
+    # twice a day, so the key cannot anchor the approval. The subject (device
+    # identity) and issuer (tenant CA) stay stable across re-issues and are
+    # only ever produced by the tenant's certificate service, so they are the
+    # anchor instead. A certificate carrying any other name still falls
+    # through to the interactive review dialog.
+    if names(original) != names(renewal):
         return False
 
     with tempfile.TemporaryDirectory(prefix=".rdp-certificate-", dir=saved.parent) as temp:
@@ -82,9 +88,8 @@ def remember_renewal(saved, original, host, certificate, fingerprint):
         if b"TLS Web Server Authentication" not in usage:
             return False
         # FreeRDP stores approvals with a plain fopen. Re-check the saved bytes right
-        # before the swap. A concurrent approval landing inside this window is a
-        # residual race, bounded because every accepted certificate reuses the key
-        # of the approval already on disk.
+        # before the swap so a concurrent interactive approval wins instead of being
+        # overwritten by this probe's renewal.
         if saved.read_bytes() != original:
             return False
         staged.replace(saved)

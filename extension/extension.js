@@ -88,22 +88,29 @@ export default class VpnRdpGnome extends Extension {
         }
     }
 
+    // Polling repaints nothing unless the state really changed, so the menu
+    // stays steady between steps instead of jumping on every refresh.
     _show(vpn, rdp, message) {
         this._vpn = vpn;
         const connected = vpn === 'connected';
         const busy = vpn === 'connecting' || vpn === 'disconnecting' || vpn === 'recovering';
         const desktop = rdp === 'open' || rdp === 'signed-in';
         const opening = rdp === 'opening';
-        this._icon.icon_name = connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic';
-        this._status.label.text = message || 'VPN disconnected';
-        this._connect.visible = !connected && !busy;
-        this._disconnect.visible = connected || vpn === 'connecting' || vpn === 'recovering';
-        this._disconnect.label.text = connected ? 'Disconnect VPN' :
-            vpn === 'recovering' ? 'Cancel VPN recovery' : 'Cancel VPN sign-in';
-        this._open.visible = !busy && !desktop && !opening;
-        this._open.label.text = connected ? 'Connect RDP' : 'Connect VPN + RDP';
-        this._close.visible = connected && (desktop || opening);
-        this._close.label.text = opening ? 'Cancel RDP sign-in' : 'Close Remote Desktop';
+        const updates = [
+            [this._icon, 'icon_name', connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic'],
+            [this._status.label, 'text', message || 'VPN disconnected'],
+            [this._connect, 'visible', !connected && !busy],
+            [this._disconnect, 'visible', connected || vpn === 'connecting' || vpn === 'recovering'],
+            [this._disconnect.label, 'text', connected ? 'Disconnect VPN' : vpn === 'recovering' ? 'Cancel VPN recovery' : 'Cancel VPN sign-in'],
+            [this._open, 'visible', !busy && !desktop && !opening],
+            [this._open.label, 'text', connected ? 'Connect RDP' : 'Connect VPN + RDP'],
+            [this._close, 'visible', connected && (desktop || opening)],
+            [this._close.label, 'text', opening ? 'Cancel RDP sign-in' : 'Close Remote Desktop'],
+        ];
+        for (const [widget, property, value] of updates) {
+            if (widget[property] !== value)
+                widget[property] = value;
+        }
     }
 
     disable() {
