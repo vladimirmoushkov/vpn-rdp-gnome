@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.5.14-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.6.0-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.5.14
+  --source-ref refs/tags/v0.6.0
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.5.14-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.6.0-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.5.14-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.6.0-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.5.14.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.6.0.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -39,8 +39,6 @@ gnome-extensions enable vpn-rdp-gnome@vladimirmoushkov.github.io
 If GNOME has not discovered the system extension yet, log out and back in, then run the enable command. Open the VPN icon in the top bar and choose **Preferences**, or press **Super** and search for **VPN Remote Desktop**. The app-menu launcher provides the same settings and can connect the VPN while the extension is disabled.
 
 ## Connect
-
-These instructions cover the 0.6.0 development branch. For the published packages above, use the [0.5.14 connection guide](https://github.com/vladimirmoushkov/vpn-rdp-gnome/blob/v0.5.14/README.md#connect).
 
 1. On **Home**, choose **Set up VPN**. Select the original `.ovpn` file and enter the VPN username. Leave **Ask every time** selected if you use NetworkManager and a separate authenticator.
 2. On **Remote Desktop**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
