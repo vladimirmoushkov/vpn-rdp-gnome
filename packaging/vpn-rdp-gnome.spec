@@ -56,6 +56,7 @@ desktop-file-validate packaging/*.desktop
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.10.0-1
 - Size windowed desktops using the current monitor and per-profile window percentage.
 - Keep maximize separate from full screen and remember explicit mode changes.
+- Route shortcuts to the focused remote window across monitors.
 
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.9.0-1
 - Add an optional per-profile preview in the top-bar menu after Windows sign-in.

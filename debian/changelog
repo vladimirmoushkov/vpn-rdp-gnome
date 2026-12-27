@@ -1,9 +1,10 @@
-vpn-rdp-gnome (0.10.0~ubuntu26.10) UNRELEASED; urgency=medium
+vpn-rdp-gnome (0.10.0~ubuntu26.10) stonking; urgency=medium
 
   * Size windowed desktops using the current monitor and a per-profile
     percentage. Use the same dimensions from Home and the top bar.
   * Keep native maximize separate from full screen and preserve the
     selected display mode across client-initiated transitions.
+  * Route keyboard shortcuts to the focused Remote Desktop monitor.
 
  -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Sun, 27 Dec 2026 21:15:00 +0200
 
