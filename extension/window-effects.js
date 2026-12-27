@@ -50,7 +50,6 @@ export class WindowEffects {
         this._pid = 0;
         this._bindings = new Set();
         this._windowSignals = [];
-        this._wmSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
         this._inputSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.input-sources'});
         this._keyboard = getKeyboardManager();
         this._remoteKeyboardFocus = false;
@@ -65,14 +64,18 @@ export class WindowEffects {
         this._signals = [
             [global.display, global.display.connect('notify::focus-window', () => this._update())],
             [global.window_manager, global.window_manager.connect('map', () => this._pickWindow())],
-            // Let the remote desktop receive GNOME's Alt+F4 close shortcut.
-            [global.window_manager, global.window_manager.connect('filter-keybinding', (_, binding) =>
-                this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
-                binding.get_name() === 'close' && binding.get_modifiers() === Clutter.ModifierType.MOD1_MASK)],
+            // While the remote desktop has focus it receives GNOME's keyboard
+            // shortcuts (Alt+Tab, Alt+F4, Super combinations, …). Only this
+            // extension's own controls stay with GNOME.
+            [global.window_manager, global.window_manager.connect('filter-keybinding', (_, binding) => {
+                const pass = this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
+                    !bindings.includes(binding.get_name());
+                console.log(`vpn-rdp debug: filter ${binding.get_name()} pass=${pass} remoteFocus=${this._remoteKeyboardFocus} mode=${Main.actionMode} pid=${this._pid}`);
+                return pass;
+            })],
             [Main.overview, Main.overview.connect('showing', () => this._update())],
             [Main.overview, Main.overview.connect('hidden', () => this._update())],
             [settings, settings.connect('changed', (_, key) => { if (effectKeys.has(key)) this._update(); })],
-            [this._wmSettings, this._wmSettings.connect('changed::button-layout', () => this._update())],
         ];
     }
 
@@ -100,6 +103,7 @@ export class WindowEffects {
                 }
             }
         }
+        console.log(`vpn-rdp debug: pickWindow selected=${selected?.get_wm_class() ?? 'none'} windowPid=${this._pid} focused=${global.display.focus_window?.get_wm_class()}`);
         if (selected === this._window) return;
 
         this._detachWindow();
@@ -122,11 +126,7 @@ export class WindowEffects {
         this._controls.add_child(handle);
         this._controls.add_child(control('view-restore-symbolic', () => this._toggleFullscreen(), 'Exit full screen'));
         this._controls.add_child(control('window-minimize-symbolic', () => this._minimize(), 'Minimize Remote Desktop'));
-        this._titlebarControls = new St.BoxLayout({style_class: 'vpn-rdp-titlebar-controls', visible: false});
-        this._titlebarControls.add_child(control('window-minimize-symbolic', () => this._minimize(), 'Minimize Remote Desktop'));
-        this._titlebarControls.add_child(control('view-fullscreen-symbolic', () => this._toggleFullscreen(), 'Enter full screen'));
         actor.add_child(this._glow);
-        Main.layoutManager.addChrome(this._titlebarControls);
         actor.add_child(this._controls);
         this._windowSignals = ['position-changed', 'size-changed', 'notify::minimized', 'notify::resizeable']
             .map(signal => selected.connect(signal, () => this._update()));
@@ -200,7 +200,7 @@ export class WindowEffects {
         const remoteFocused = this._isDesktopWindow(focused) && !focused.minimized && !Main.overview.visible;
         this._setRemoteKeyboardFocus(remoteFocused);
         this._setBindings(remoteFocused && focused === window);
-        if (!window || !this._glow || !this._controls || !this._titlebarControls) return;
+        if (!window || !this._glow || !this._controls) return;
 
         const fullscreen = window.is_fullscreen();
         const frame = window.get_frame_rect();
@@ -218,28 +218,11 @@ export class WindowEffects {
         }
         this._glow.set_position(x - margin, y - margin);
         this._glow.visible = showGlow;
-        this._updateTitlebarControls(focused && !fullscreen, frame, -y);
+        // Windowed sessions use the standard Mutter title-bar buttons; the
+        // floating controls only complement the borderless full-screen view.
         this._controls.visible = focused && fullscreen && this._settings.get_boolean('fullscreen-controls');
         if (this._controls.visible) this._positionControls(x, y, frame);
         else this._endDrag();
-    }
-
-    _updateTitlebarControls(windowed, frame, titlebarHeight) {
-        this._titlebarControls.visible = windowed;
-        if (!windowed) return;
-        const [left, right = ''] = this._wmSettings.get_string('button-layout').split(':');
-        const onLeft = left.split(',').includes('close');
-        const buttons = (onLeft ? left : right).split(',').filter(name => name === 'close' ||
-            (name === 'minimize' && this._window.can_minimize()) || (name === 'maximize' && this._window.can_maximize()));
-        // SDL's client-side decoration can omit controls advertised by the window manager.
-        // Keep both RDP actions available and position them beside any regular title-bar buttons.
-        const [, width] = this._titlebarControls.get_preferred_width(-1);
-        const [, height] = this._titlebarControls.get_preferred_height(width);
-        const captionHeight = Math.max(height + 4, titlebarHeight);
-        const inset = 6 + buttons.length * Math.max(26, captionHeight - 2);
-        const offset = onLeft ? inset : frame.width - width - inset;
-        this._titlebarControls.set_position(frame.x + Math.max(0, Math.min(offset, frame.width - width)),
-            frame.y + Math.floor((captionHeight - height) / 2));
     }
 
     _positionControls(x, y, frame) {
@@ -351,6 +334,7 @@ export class WindowEffects {
 
     _setRemoteKeyboardFocus(focused) {
         if (this._remoteKeyboardFocus === focused) return;
+        console.log(`vpn-rdp debug: remoteKeyboardFocus=${focused} pid=${this._pid} focused=${global.display.focus_window?.get_wm_class()}`);
         this._remoteKeyboardFocus = focused;
         if (this._inputSettings.get_strv('xkb-options').some(option => altShiftOptions.has(option)))
             this._keyboard.reapply();
@@ -369,9 +353,8 @@ export class WindowEffects {
         this._window = null;
         this._desktopWorkspace = this._returnWorkspace = null;
         this._glow?.destroy();
-        this._titlebarControls?.destroy();
         this._controls?.destroy();
-        this._glow = this._titlebarControls = this._controls = null;
+        this._glow = this._controls = null;
         this._glowGeometry = null;
     }
 

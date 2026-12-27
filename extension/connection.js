@@ -18,9 +18,21 @@ export function request(method, cancellable, config) {
         }));
 }
 
+function primaryMonitorScale() {
+    // Fractional scaling makes XWayland windows render at native pixels.
+    // The service multiplies its windowed /size by this to look right.
+    try {
+        if (typeof global === 'undefined' || !global.display) return 1;
+        return global.display.get_monitor_scale(global.display.get_primary_monitor());
+    } catch {
+        return 1;
+    }
+}
+
 export function configFrom(settings) {
     const {host, ip} = desktopAddress(settings);
     return {
+        windowScale: primaryMonitorScale(),
         profile: settings.get_string('profile'),
         host,
         desktopIp: ip || null,

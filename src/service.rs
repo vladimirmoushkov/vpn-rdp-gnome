@@ -1,6 +1,7 @@
 use crate::keyring;
 use crate::network::{
-    active_tunnel, interface_owns_default, nmcli, probe_destinations, read, verify_path,
+    active_tunnel, interface_owns_default, nmcli, probe_destinations, probe_once, read,
+    verify_path,
 };
 use crate::profile::{Profile, parse_split_route};
 use crate::vpn_sign_in;
@@ -50,6 +51,10 @@ struct Settings {
     multimon: bool,
     clipboard: bool,
     security_keys: bool,
+    /// Monitor scale the session runs on; XWayland windows are sized in
+    /// native pixels, so the windowed default scales with the desktop.
+    #[serde(default)]
+    window_scale: Option<f64>,
 }
 
 fn enabled_by_default() -> bool {
@@ -121,6 +126,66 @@ fn vpn_routes(destinations: &[SocketAddr], subnet: Option<IpNet>) -> Vec<IpNet> 
         }
     }
     routes.into_iter().collect()
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    /// A watch started long enough ago that its grace window has passed.
+    fn past_grace() -> (Instant, Instant) {
+        let started = Instant::now() - STALL_GRACE - Duration::from_secs(1);
+        (started, started + STALL_GRACE + Duration::from_secs(1))
+    }
+
+    #[test]
+    fn a_success_resets_the_failure_count() {
+        let (started, now) = past_grace();
+        let mut watch = StallWatch::new(started);
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+        assert_eq!(watch.observe(true, true, now), StallAction::Healthy);
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+        assert_eq!(watch.observe(false, true, now), StallAction::Stall);
+    }
+
+    #[test]
+    fn three_consecutive_failures_stall_the_tunnel() {
+        let (started, now) = past_grace();
+        let mut watch = StallWatch::new(started);
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+        assert_eq!(watch.observe(false, true, now), StallAction::Stall);
+    }
+
+    #[test]
+    fn a_down_underlying_network_is_not_a_stall() {
+        let (started, now) = past_grace();
+        let mut watch = StallWatch::new(started);
+        for _ in 0..10 {
+            assert_eq!(watch.observe(false, false, now), StallAction::NetworkProblem);
+        }
+        // Recovery of the network alone does not instantly condemn the tunnel.
+        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
+    }
+
+    #[test]
+    fn the_grace_period_ignores_early_failures() {
+        let now = Instant::now();
+        let mut watch = StallWatch::new(now);
+        for _ in 0..10 {
+            assert_eq!(
+                watch.observe(false, true, now + STALL_GRACE / 2),
+                StallAction::Wait
+            );
+        }
+        // After the grace window the same failures count.
+        assert_eq!(
+            watch.observe(false, true, now + STALL_GRACE + Duration::from_secs(1)),
+            StallAction::Wait
+        );
+    }
 }
 
 #[cfg(test)]
@@ -518,32 +583,56 @@ fn announce_progress(
     };
     let mut last_message = String::new();
     let mut last_error = false;
+    let mut last_vpn = String::new();
+    let mut last_rdp = String::new();
     let mut changed_at = Instant::now();
     let mut reminded = false;
     let mut notification = 0u32;
     while !stopping.load(Ordering::Relaxed) {
-        let (message, busy, error) = {
+        let (message, busy, error, vpn, rdp) = {
             let state = status.lock().unwrap();
             (
                 state.message.clone(),
                 matches!(state.vpn, "connecting" | "recovering" | "disconnecting")
                     || state.rdp == "opening",
                 state.error,
+                state.vpn.to_owned(),
+                state.rdp.to_owned(),
             )
         };
         let changed = message != last_message || error != last_error;
         if changed {
             changed_at = Instant::now();
             reminded = false;
+            last_message = message.clone();
         }
+        // Detail messages keep flowing into the menu without a bubble per step.
+        // A bubble appears only for a prompt needing action, a VPN phase change,
+        // Remote Desktop opening or failing, a new error, the session outcome,
+        // or a step stuck long enough to remind about.
+        let actionable = ["Enter", "Complete", "Review"]
+            .iter()
+            .any(|prefix| message.starts_with(prefix));
+        let phase = vpn != last_vpn && vpn != "disconnecting";
+        let rdp_opened = rdp == "open" && last_rdp != "open";
+        let rdp_failed = rdp == "closed" && last_rdp == "opening";
+        let last_vpn_was_off = last_vpn.is_empty() || last_vpn == "off";
+        let finished = vpn == "off" && !last_vpn_was_off;
+        let error_new = error && !last_error;
         let remind = !error
             && busy
             && !reminded
             && changed_at.elapsed() >= Duration::from_secs(20)
-            && !["Enter", "Complete", "Review"]
-                .iter()
-                .any(|prefix| message.starts_with(prefix));
-        if (changed || remind) && !message.is_empty() {
+            && !actionable;
+        last_vpn = vpn;
+        last_rdp = rdp;
+        if (actionable || phase || rdp_opened || rdp_failed || error_new || finished || remind)
+            && !message.is_empty()
+        {
+            eprintln!(
+                "vpn-rdp announce: actionable={actionable} phase={phase} opened={rdp_opened} \
+                 failed={rdp_failed} finished={finished} remind={remind} message={message:?}"
+            );
             let mut body = message
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
@@ -574,7 +663,6 @@ fn announce_progress(
                 Ok(id) => notification = id,
                 Err(call_error) => eprintln!("Could not send notification: {call_error}"),
             }
-            last_message = message;
             last_error = error;
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -918,7 +1006,7 @@ fn run_session(
                 state.message = "VPN connected. Checking the route to Remote Desktop…".into();
             }
         }
-        let loss = watch_vpn(
+        let stalled = match watch_vpn(
             settings,
             &identity,
             &destinations,
@@ -926,20 +1014,28 @@ fn run_session(
             status,
             &receiver,
             intent,
-        )?;
-        let Some(after_sleep) = loss else {
-            return Ok(());
+        )? {
+            WatchOutcome::Cancelled => return Ok(()),
+            WatchOutcome::Stalled => true,
+            WatchOutcome::Lost { after_sleep } => {
+                resuming = after_sleep && intent.resume.load(Ordering::Relaxed);
+                false
+            }
         };
-        resuming = after_sleep && intent.resume.load(Ordering::Relaxed);
-        if !resuming && !intent.recover() {
+        if !stalled && !resuming && !intent.recover() {
             bail!("VPN connection lost. Connect the VPN again when the network is available.");
+        }
+        if stalled && !intent.recover() {
+            bail!("VPN stalled. Connect the VPN again when the network is available.");
         }
         {
             let mut state = status.lock().unwrap();
             state.vpn = "recovering";
             state.rdp = "closed";
             state.window_pid = 0;
-            state.message = if resuming {
+            state.message = if stalled {
+                "VPN stalled. Reconnecting with a fresh tunnel…"
+            } else if resuming {
                 "Restoring the VPN after sleep…"
             } else {
                 "VPN connection lost. Waiting for the network to recover…"
@@ -974,6 +1070,54 @@ fn wait_for_uplink(retry_at: Instant, cancelled: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(200));
     }
     false
+}
+
+/// Watches the tunnel data plane while NetworkManager still reports it
+/// active. A tunnel whose probes keep failing with the underlying network
+/// up is stalled: tear it down and let the recovery loop rebuild it.
+const STALL_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const STALL_GRACE: Duration = Duration::from_secs(30);
+const STALL_FAILURES: u32 = 3;
+
+#[derive(Debug, PartialEq)]
+enum StallAction {
+    Healthy,
+    Wait,
+    NetworkProblem,
+    Stall,
+}
+
+#[derive(Debug)]
+struct StallWatch {
+    failures: u32,
+    started: Instant,
+}
+
+impl StallWatch {
+    fn new(now: Instant) -> Self {
+        StallWatch { failures: 0, started: now }
+    }
+
+    fn observe(&mut self, probe_ok: bool, network_up: bool, now: Instant) -> StallAction {
+        if probe_ok {
+            self.failures = 0;
+            return StallAction::Healthy;
+        }
+        if !network_up {
+            // The underlying network owns this failure; recovery waits for it.
+            self.failures = 0;
+            return StallAction::NetworkProblem;
+        }
+        if now.duration_since(self.started) < STALL_GRACE {
+            return StallAction::Wait;
+        }
+        self.failures += 1;
+        if self.failures >= STALL_FAILURES {
+            StallAction::Stall
+        } else {
+            StallAction::Wait
+        }
+    }
 }
 
 struct VpnTunnel {
@@ -1084,6 +1228,12 @@ fn connect_vpn(
     }))
 }
 
+enum WatchOutcome {
+    Cancelled,
+    Lost { after_sleep: bool },
+    Stalled,
+}
+
 fn watch_vpn(
     settings: &Settings,
     identity: &str,
@@ -1092,15 +1242,19 @@ fn watch_vpn(
     status: &Mutex<State>,
     receiver: &mpsc::Receiver<DesktopAction>,
     intent: &VpnIntent,
-) -> Result<Option<bool>> {
+) -> Result<WatchOutcome> {
     let mut desktop: Option<RemoteDesktop> = None;
     let mut wake_deadline = None;
+    let mut watch = StallWatch::new(Instant::now());
+    let mut next_probe = Instant::now() + STALL_PROBE_INTERVAL;
     while !intent.cancelled() {
         if intent.sleeping.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
         if intent.woke.swap(false, Ordering::SeqCst) {
+            // Give the rebuilt path a fresh grace period before judging it.
+            watch = StallWatch::new(Instant::now());
             wake_deadline = Some(Instant::now() + Duration::from_secs(30));
             while let Ok(action) = receiver.try_recv() {
                 if matches!(action, DesktopAction::Close) {
@@ -1121,14 +1275,38 @@ fn watch_vpn(
         }
         if !vpn.active() {
             set_desktop(status, "closed", "VPN connection lost.", true);
-            return Ok(Some(
-                wake_deadline.is_some_and(|deadline| Instant::now() < deadline),
-            ));
+            return Ok(WatchOutcome::Lost {
+                after_sleep: wake_deadline.is_some_and(|deadline| Instant::now() < deadline),
+            });
         }
         ensure!(
             !interface_owns_default(&vpn.interface)?,
             "The VPN installed a default route and was closed."
         );
+        if Instant::now() >= next_probe {
+            next_probe = Instant::now() + STALL_PROBE_INTERVAL;
+            let healthy = destinations
+                .iter()
+                .any(|target| probe_once(*target, &vpn.interface));
+            match watch.observe(healthy, network_available(), Instant::now()) {
+                StallAction::Healthy | StallAction::Wait => (),
+                StallAction::NetworkProblem => {
+                    set_desktop(status, "closed", "VPN connection lost.", true);
+                    return Ok(WatchOutcome::Lost {
+                        after_sleep: wake_deadline.is_some_and(|d| Instant::now() < d),
+                    });
+                }
+                StallAction::Stall => {
+                    set_desktop(
+                        status,
+                        "closed",
+                        "VPN stalled. Reconnecting with a fresh tunnel…",
+                        true,
+                    );
+                    return Ok(WatchOutcome::Stalled);
+                }
+            }
+        }
         if let Some(client) = &mut desktop {
             if verify_path(client.target, &vpn.interface).is_err() {
                 set_desktop(
@@ -1236,7 +1414,7 @@ fn watch_vpn(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    Ok(None)
+    Ok(WatchOutcome::Cancelled)
 }
 
 fn set_desktop(
@@ -1295,6 +1473,24 @@ fn open_desktop(
     )?;
     let sdl_config = crate::rdp_ui::sdl_config(&mut command)?;
     command.arg("/dynamic-resolution");
+    // The certificate probe shows its own brief window, so give it the same
+    // geometry as the real session; otherwise a small default-sized window
+    // flashes before authentication finishes.
+    if options.fullscreen {
+        command.arg("/f");
+    } else {
+        // Without an explicit size the SDL window opens at FreeRDP's
+        // default and dynamic resolution keeps it there. 720p is the
+        // smallest comfortable windowed desktop; fractional scaling
+        // makes XWayland measure windows in native pixels, so the
+        // shell-reported scale keeps the apparent size constant.
+        let scale = settings.window_scale.unwrap_or(1.0).clamp(1.0, 4.0);
+        command.arg(format!(
+            "/size:{}x{}",
+            (1280.0 * scale).round() as u32,
+            (720.0 * scale).round() as u32
+        ));
+    }
     if !review_probe {
         if matches!(settings.auth, RdpAuth::Entra) {
             command.env(
@@ -1304,9 +1500,6 @@ fn open_desktop(
             if let Some(socket) = &options.entra_socket {
                 command.env("VPN_RDP_ENTRA_SOCKET", socket);
             }
-        }
-        if options.fullscreen {
-            command.arg("/f");
         }
         if settings.multimon {
             command.arg("/multimon");

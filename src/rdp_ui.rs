@@ -76,6 +76,10 @@ pub fn sdl_config(command: &mut Command) -> Result<Option<TempDir>> {
     command
         .env("XDG_CONFIG_HOME", runtime.path())
         .env("VPN_RDP_DESKTOP_CONFIG_HOME", desktop)
+        // Wayland SDL surfaces arrive undecorated, which forced the extension
+        // to float its own buttons over windowed sessions. XWayland gives the
+        // window a standard Mutter title bar with the usual buttons instead.
+        .env("SDL_VIDEODRIVER", "x11")
         .args(["-grab-mouse", "-grab-keyboard", "-sdl-connection-dialog"]);
     Ok(Some(runtime))
 }
