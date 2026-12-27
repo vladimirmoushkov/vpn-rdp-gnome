@@ -8,11 +8,21 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 
-spec = importlib.util.spec_from_file_location("aad_helper", sys.argv.pop(1))
+if __name__ != "__main__":
+    raise unittest.SkipTest("Run test_entra.py with the patched FreeRDP helper path")
+if len(sys.argv) < 2:
+    sys.exit("Usage: python3 -B packaging/test_entra.py /path/to/xdg-aad-helper.py [unittest options]")
+helper_path = Path(sys.argv.pop(1))
+if not helper_path.is_file():
+    sys.exit(f"Patched FreeRDP helper file not found: {helper_path}")
+spec = importlib.util.spec_from_file_location("aad_helper", helper_path)
+if spec is None or spec.loader is None:
+    sys.exit("Expected a Python file for the patched FreeRDP helper")
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
 native = "https://login.microsoftonline.com/common/oauth2/nativeclient"

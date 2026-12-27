@@ -2,7 +2,7 @@ import Adw from 'gi://Adw?version=1';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
-import {configFrom, desktopAddress, request} from './connection.js';
+import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, desktopLabel, request} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -59,28 +59,55 @@ function runHostsCommand(argv) {
     }));
 }
 
-function desktopAddressGroup(page, settings) {
+function desktopAddressGroup(page, settings, onPending) {
     const group = new Adw.PreferencesGroup({title: 'Desktop address',
         description: 'Enter the hostname, the VPN IP, or both. Microsoft Entra requires the hostname. Saving both also updates /etc/hosts.'});
     page.add(group);
-    const address = desktopAddress(settings);
+    let address = desktopAddress(settings);
     const hostRow = new Adw.EntryRow({title: 'Desktop hostname', text: address.host});
     const ipRow = new Adw.EntryRow({title: 'Desktop IP address', text: address.ip});
     group.add(hostRow);
     group.add(ipRow);
     const saveRow = new Adw.ActionRow({title: 'Apply desktop address'});
     const save = button('Save', apply);
+    const revert = button('Revert', reload);
     save.add_css_class('suggested-action');
+    saveRow.add_suffix(revert);
     saveRow.add_suffix(save);
     group.add(saveRow);
     let applying = false;
-    const changed = () => {
-        const host = hostRow.text.trim();
-        const ip = ipRow.text.trim();
-        save.sensitive = !applying && (host !== address.host || ip !== address.ip || Boolean(host && ip));
-    };
+    const dirty = () => hostRow.text.trim() !== address.host || ipRow.text.trim() !== address.ip;
+    function updateButtons() {
+        revert.visible = dirty();
+        revert.sensitive = !applying;
+        // A saved hostname/IP pair can be applied again to repair its hosts entry.
+        save.sensitive = !applying && (dirty() || Boolean(address.host && address.ip));
+        onPending(applying || dirty());
+    }
+    function changed() {
+        saveRow.subtitle = dirty() ? 'Unsaved changes. Save or revert before connecting.' : '';
+        updateButtons();
+    }
+    function reload() {
+        address = desktopAddress(settings);
+        hostRow.text = address.host;
+        ipRow.text = address.ip;
+        changed();
+    }
     hostRow.connect('changed', changed);
     ipRow.connect('changed', changed);
+    for (const key of ['host', 'desktop-ip', 'address-saved', 'routes']) {
+        settings.connect(`changed::${key}`, () => {
+            if (applying) return;
+            if (!dirty()) {
+                reload();
+                return;
+            }
+            address = desktopAddress(settings);
+            changed();
+            if (dirty()) saveRow.subtitle = 'Address changed elsewhere. Revert to load it or save your edits.';
+        });
+    }
     changed();
 
     async function apply() {
@@ -101,7 +128,8 @@ function desktopAddressGroup(page, settings) {
             return;
         }
         applying = true;
-        hostRow.sensitive = ipRow.sensitive = save.sensitive = false;
+        hostRow.sensitive = ipRow.sensitive = false;
+        updateButtons();
         try {
             if (host && ip) {
                 const [status, error] = await runHostsCommand([hostsHelper, 'check', host, ip]);
@@ -114,38 +142,64 @@ function desktopAddressGroup(page, settings) {
                     throw new Error(error || 'Could not check /etc/hosts.');
                 }
             }
-            address.host = host;
-            address.ip = parsed ? parsed.to_string() : '';
-            settings.set_string('host', address.host);
-            settings.set_string('desktop-ip', address.ip);
-            settings.set_boolean('address-saved', true);
-            hostRow.set_text(address.host);
-            ipRow.set_text(address.ip);
+            const current = desktopAddress(settings);
+            if (current.host !== address.host || current.ip !== address.ip)
+                throw new Error('Address changed elsewhere. Revert to load it or save your edits.');
+            // Publish the hostname and address as one change to other windows and the panel.
+            const edit = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
+            edit.delay();
+            if (!edit.set_string('host', host) || !edit.set_string('desktop-ip', parsed ? parsed.to_string() : '') ||
+                !edit.set_boolean('address-saved', true))
+                throw new Error('Could not save the desktop address.');
+            edit.apply();
+            reload();
             saveRow.subtitle = host && ip ? 'Desktop address and /etc/hosts mapping saved.' : 'Desktop address saved.';
         } catch (error) {
+            address = desktopAddress(settings);
             saveRow.subtitle = error.message;
         } finally {
             applying = false;
             hostRow.sensitive = ipRow.sensitive = true;
-            changed();
+            updateButtons();
         }
     }
 }
 
-function vpnRoutingGroup(page, settings, window, binary) {
+function vpnRoutingGroup(page, settings, window, binary, onPending) {
     const group = new Adw.PreferencesGroup({title: 'VPN routing',
         description: 'Leave the subnet blank to route only to the desktop IP. Use CIDR or a dotted IPv4 netmask to reach a subnet.'});
-    const row = new Adw.EntryRow({title: 'VPN subnet', text: settings.get_string('vpn-subnet'), show_apply_button: true});
+    let saved = settings.get_string('vpn-subnet');
+    const row = new Adw.EntryRow({title: 'VPN subnet', text: saved, show_apply_button: true});
+    const revert = button('Revert', () => row.text = saved);
+    revert.visible = false;
+    row.add_suffix(revert);
     group.add(row);
     page.add(group);
-    row.connect('changed', () => row.remove_css_class('error'));
+    function updatePending() {
+        revert.visible = row.text.trim() !== saved;
+        onPending(revert.visible);
+    }
+    row.connect('changed', () => {
+        row.remove_css_class('error');
+        updatePending();
+    });
+    settings.connect('changed::vpn-subnet', () => {
+        const dirty = row.text.trim() !== saved;
+        saved = settings.get_string('vpn-subnet');
+        if (!dirty) row.text = saved;
+        if (row.text.trim() !== saved)
+            window.add_toast(new Adw.Toast({title: 'VPN subnet changed elsewhere. Apply to overwrite it.'}));
+        updatePending();
+    });
     row.connect('apply', async () => {
         const input = row.text.trim();
+        const previous = saved;
         row.sensitive = false;
         try {
             const subnet = input ? await runHelper([binary, 'route-check', '--', input]) : '';
-            settings.set_string('vpn-subnet', subnet);
             row.text = subnet;
+            if (previous !== saved) throw new Error('VPN subnet changed elsewhere. Apply again to overwrite it.');
+            if (!settings.set_string('vpn-subnet', subnet)) throw new Error('Could not save the VPN subnet.');
             window.add_toast(new Adw.Toast({title: 'VPN routing saved. Reconnect the VPN to apply it.'}));
         } catch (error) {
             row.add_css_class('error');
@@ -159,12 +213,14 @@ function vpnRoutingGroup(page, settings, window, binary) {
 function connectionGroup(page, settings, window) {
     const actions = new Adw.PreferencesGroup({title: 'Connection'});
     const vpnRow = new Adw.ActionRow({title: 'VPN'});
-    const rdpRow = new Adw.ActionRow({title: 'Remote Desktop'});
+    const rdpRow = new Adw.ActionRow({title: 'Remote Desktop', use_markup: false});
     const status = new Adw.ActionRow({title: 'Connection status', subtitle: 'VPN disconnected'});
     const cancel = new Gio.Cancellable();
     let vpn = '';
     let rdp = '';
     let refreshing = false;
+    let addressPending = false;
+    let subnetPending = false;
     const vpnButton = button('Connect VPN', () => {
         run(vpnBusy() || vpn === 'connected' ? 'Disconnect' : 'Connect');
     });
@@ -174,7 +230,7 @@ function connectionGroup(page, settings, window) {
         else if (rdpOpen() || rdp === 'opening')
             run('CloseDesktop');
         else
-            run('OpenDesktopInMode', new GLib.Variant('(b)', [settings.get_boolean('fullscreen')]));
+            run('OpenDesktopWithSettings');
     });
     const vpnBusy = () => vpn === 'connecting' || vpn === 'recovering';
     const rdpOpen = () => rdp === 'open' || rdp === 'signed-in';
@@ -194,10 +250,37 @@ function connectionGroup(page, settings, window) {
         'Opens the VPN sign-in prompt when the network returns.');
     recovery.connect('notify::active', () => run('SetRecovery', new GLib.Variant('(b)', [recovery.active])));
 
+    function launchIssue(method, config) {
+        if (addressPending) return 'Save or revert the desktop address below.';
+        if (subnetPending && method !== 'OpenDesktopWithSettings') return 'Apply or revert the VPN subnet below.';
+        return connectionIssue(method, config);
+    }
+
+    function updateActions() {
+        const config = configFrom(settings);
+        const connected = vpn === 'connected';
+        const closing = connected && (rdpOpen() || rdp === 'opening');
+        const vpnIssue = vpn === 'off' ? launchIssue('Connect', config) : '';
+        const rdpIssue = launchIssue(connected ? 'OpenDesktopWithSettings' : 'ConnectAndOpenDesktop', config);
+        vpnButton.label = connected ? 'Disconnect VPN' : vpnBusy() ? 'Cancel VPN' : 'Connect VPN';
+        vpnButton.sensitive = connected || vpnBusy() || (vpn === 'off' && !vpnIssue);
+        vpnRow.subtitle = vpnIssue;
+        rdpButton.label = connected ?
+            (rdpOpen() ? 'Disconnect RDP' : rdp === 'opening' ? 'Cancel RDP sign-in' : 'Connect RDP') :
+            'Connect VPN + RDP';
+        rdpButton.sensitive = closing || ((connected || vpn === 'off') && !rdpIssue);
+        const showTarget = !closing && (connected || vpn === 'off') && !vpnIssue;
+        rdpRow.subtitle = showTarget ? rdpIssue || desktopLabel(config) : '';
+    }
+
     async function run(method, params) {
         try {
-            const startsVpn = method === 'Connect' || method === 'ConnectAndOpenDesktop';
-            await request(method, cancel, startsVpn ? configFrom(settings) : params);
+            if (method === 'Connect' || method === 'ConnectAndOpenDesktop' || method === 'OpenDesktopWithSettings') {
+                params = method === 'OpenDesktopWithSettings' ? desktopConfigFrom(settings) : configFrom(settings);
+                const issue = launchIssue(method, params);
+                if (issue) throw new Error(issue);
+            }
+            await request(method, cancel, params);
             await refresh();
         } catch (error) {
             if (!cancel.is_cancelled()) window.add_toast(new Adw.Toast({title: error.message}));
@@ -221,15 +304,11 @@ function connectionGroup(page, settings, window) {
         } finally {
             refreshing = false;
         }
-        vpnButton.label = vpn === 'connected' ? 'Disconnect VPN' : vpnBusy() ? 'Cancel VPN' : 'Connect VPN';
-        vpnButton.sensitive = vpn !== 'disconnecting';
-        rdpButton.label = vpn === 'connected' ?
-            (rdpOpen() ? 'Disconnect RDP' : rdp === 'opening' ? 'Cancel RDP sign-in' : 'Connect RDP') :
-            'Connect VPN + RDP';
-        rdpButton.sensitive = vpn === 'connected' || vpn === 'off';
+        updateActions();
     }
 
-    rdpButton.sensitive = false;
+    settings.connect('changed', updateActions);
+    updateActions();
     refresh();
     const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
         refresh();
@@ -242,153 +321,161 @@ function connectionGroup(page, settings, window) {
         }
         return false;
     });
-}
-
-function credential(group, settings, binary, {title, kind, algorithm, period}) {
-    const row = new Adw.PasswordEntryRow({title});
-    const status = new Adw.ActionRow({title: `${title} in Keyring`, subtitle: 'Select Save to keep the entered value.'});
-    const save = button('Save', () => act('store'));
-    const forget = button('Remove', () => act('forget'));
-    save.sensitive = false;
-    status.add_suffix(save);
-    status.add_suffix(forget);
-    group.add(row);
-    group.add(status);
-
-    let working = false;
-    row.connect('changed', () => save.sensitive = !working && row.get_text().length > 0);
-    async function act(action) {
-        const profile = settings.get_string('profile');
-        if (!profile.startsWith('/')) {
-            status.subtitle = 'Choose your OpenVPN profile first.';
-            return;
-        }
-        working = true;
-        save.sensitive = forget.sensitive = false;
-        status.subtitle = 'Contacting GNOME Keyring…';
-        try {
-            const params = [action, '--profile', profile, '--kind', kind];
-            if (algorithm && action === 'store')
-                params.push('--algorithm', ['sha1', 'sha256', 'sha512'][algorithm.selected], '--period', `${period.value}`);
-            const operation = runHelper([binary, 'keyring', ...params], action === 'store' ? row.get_text() : null);
-            row.set_text('');
-            status.subtitle = await operation;
-            if (action === 'store' && kind === 'totp-seed') settings.set_boolean('use-keyring', true);
-        } catch (error) {
-            console.error('VPN keyring helper failed:', error.message);
-            status.subtitle = error.message || 'Could not update GNOME Keyring.';
-        } finally {
-            working = false;
-            save.sensitive = row.get_text().length > 0;
-            forget.sensitive = true;
-        }
-    }
-    settings.connect('changed::profile', () => {
-        row.set_text('');
-        status.subtitle = 'Select Save to keep the entered value.';
-    });
-}
-
-function passwordCredential(group, settings, window, binary) {
-    const row = new Adw.PasswordEntryRow({title: 'VPN password'});
-    const status = new Adw.ActionRow({title: 'Password in Keyring', subtitle: 'Checking GNOME Keyring…'});
-    const save = button('Save', () => act('store'));
-    const forget = button('Remove', () => act('forget'));
-    save.sensitive = false;
-    status.add_suffix(save);
-    status.add_suffix(forget);
-    group.add(row);
-    group.add(status);
-
-    let working = false;
-    const savedText = 'Saved in GNOME Keyring for this account. Enter a new password above and select Save to replace it.';
-    const emptyText = 'No password saved for this account. Enter it above and select Save, or type it at sign-in.';
-
-    row.connect('changed', () => {
-        save.sensitive = !working && row.get_text().length > 0;
-    });
-
-    async function refresh() {
-        const profile = settings.get_string('profile');
-        const user = settings.get_string('vpn-user').trim();
-        if (!profile.startsWith('/') || !user) {
-            status.subtitle = 'Choose a profile and enter the VPN username to save a password.';
-            forget.sensitive = false;
-            save.sensitive = false;
-            return;
-        }
-        try {
-            const state = await runHelper([binary, 'keyring', 'status', '--profile', profile,
-                `--user=${user}`, '--kind', 'saved-password']);
-            if (profile !== settings.get_string('profile') || user !== settings.get_string('vpn-user').trim())
-                return;
-            status.subtitle = state === 'saved' ? savedText : emptyText;
-            forget.sensitive = !working && state === 'saved';
-        } catch (error) {
-            console.error('Could not check remembered VPN password:', error.message);
-            status.subtitle = error.message || 'GNOME Keyring is unavailable.';
-            forget.sensitive = false;
-        } finally {
-            if (!working) save.sensitive = row.get_text().length > 0 && Boolean(user);
-        }
-    }
-
-    async function act(action) {
-        const profile = settings.get_string('profile');
-        const user = settings.get_string('vpn-user').trim();
-        if (!profile.startsWith('/')) {
-            status.subtitle = 'Choose your OpenVPN profile first.';
-            return;
-        }
-        if (!user) {
-            status.subtitle = 'Enter the VPN username first so the password matches the account.';
-            return;
-        }
-        const password = row.get_text();
-        row.set_text('');
-        working = true;
-        save.sensitive = forget.sensitive = false;
-        status.subtitle = 'Contacting GNOME Keyring…';
-        try {
-            const argv = action === 'store'
-                ? [binary, 'keyring', 'store', '--profile', profile, `--user=${user}`, '--kind', 'saved-password']
-                : [binary, 'keyring', 'forget-password', '--profile', profile, `--user=${user}`];
-            const message = await runHelper(argv, action === 'store' ? password : null);
-            if (action === 'store') {
-                settings.set_boolean('use-keyring', true);
-                window.add_toast(new Adw.Toast({title: message || 'VPN password saved in GNOME Keyring'}));
-            } else {
-                window.add_toast(new Adw.Toast({title: message || 'Remembered VPN password removed'}));
-            }
-        } catch (error) {
-            console.error(`Could not ${action} VPN password:`, error.message);
-            status.subtitle = error.message || `Could not ${action} the VPN password.`;
-        } finally {
-            working = false;
-            await refresh();
-        }
-    }
-
-    const onIdentityChanged = () => {
-        row.set_text('');
-        if (!working) refresh();
+    return {
+        addressChanged(pending) {
+            addressPending = pending;
+            updateActions();
+        },
+        subnetChanged(pending) {
+            subnetPending = pending;
+            updateActions();
+        },
     };
-    settings.connect('changed::profile', onIdentityChanged);
-    settings.connect('changed::vpn-user', onIdentityChanged);
+}
+
+function credential(group, settings, window, binary, {kind, algorithm, period}) {
+    const password = kind === 'saved-password';
+    const title = password ? 'VPN password' : 'TOTP seed';
+    const row = new Adw.PasswordEntryRow({title});
+    const status = new Adw.ActionRow({title: password ? 'Password in Keyring' : 'TOTP seed in Keyring',
+        use_markup: false});
+    const save = button('Save', () => update(true));
+    const forget = button('Remove', () => update(false));
+    status.add_suffix(save);
+    status.add_suffix(forget);
+    group.add(row);
+    group.add(status);
+
+    let saved = false;
+    let working = false;
+    let revision = 0;
+    let timer = 0;
+    let closed = false;
+
+    function identity() {
+        const profile = settings.get_string('profile');
+        const user = settings.get_string('vpn-user').trim();
+        if (!profile.startsWith('/') || (password && !user)) return null;
+        const args = ['--profile', profile];
+        if (password) args.push(`--user=${user}`);
+        return args;
+    }
+
+    function updateButtons() {
+        save.sensitive = !working && Boolean(identity()) && row.get_text().length > 0;
+        forget.sensitive = !working && saved;
+    }
+
+    function showStatus() {
+        status.remove_css_class('error');
+        if (password)
+            status.subtitle = saved ? 'Saved for this account.' : 'No password saved for this account.';
+        else
+            status.subtitle = saved ? 'Saved for this profile.' : 'No seed saved for this profile.';
+        updateButtons();
+    }
+
+    function cancelLookup() {
+        revision++;
+        if (timer) GLib.source_remove(timer);
+        timer = 0;
+    }
+
+    async function lookup(args, version, keepError = false) {
+        try {
+            const result = await runHelper([binary, 'keyring', 'status', ...args, '--kind', kind]);
+            if (version !== revision) return;
+            saved = result === 'saved';
+            if (keepError) updateButtons();
+            else showStatus();
+        } catch (error) {
+            if (version !== revision || keepError) return;
+            status.add_css_class('error');
+            status.subtitle = error.message || 'GNOME Keyring is unavailable.';
+        }
+    }
+
+    function refresh() {
+        cancelLookup();
+        saved = false;
+        status.remove_css_class('error');
+        updateButtons();
+        const args = identity();
+        if (!args) {
+            status.subtitle = password ? 'Choose a profile and enter the VPN username.' : 'Choose a profile first.';
+            return;
+        }
+        status.subtitle = 'Checking GNOME Keyring…';
+        if (working) return;
+        // The profile and username fields write to GSettings on every keystroke.
+        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+            timer = 0;
+            lookup(args, revision);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    async function update(store) {
+        const args = identity();
+        if (!args || working) return;
+        cancelLookup();
+        const version = revision;
+        working = true;
+        updateButtons();
+        status.remove_css_class('error');
+        status.subtitle = 'Contacting GNOME Keyring…';
+        const action = store ? 'store' : password ? 'forget-password' : 'forget';
+        if (store || !password) args.push('--kind', kind);
+        if (store && !password)
+            args.push('--algorithm', ['sha1', 'sha256', 'sha512'][algorithm.selected], '--period', String(period.value));
+        const value = store ? row.get_text() : null;
+        row.set_text('');
+        try {
+            await runHelper([binary, 'keyring', action, ...args], value);
+            if (version !== revision) return;
+            saved = store;
+            if (store) settings.set_boolean('use-keyring', true);
+            showStatus();
+        } catch (error) {
+            if (version !== revision) return;
+            status.add_css_class('error');
+            status.subtitle = error.message || 'Could not update GNOME Keyring.';
+            lookup(identity(), version, true);
+        } finally {
+            working = false;
+            if (!closed) {
+                if (version !== revision) refresh();
+                else updateButtons();
+            }
+        }
+    }
+
+    function onIdentityChanged() {
+        row.set_text('');
+        refresh();
+    }
+    row.connect('changed', updateButtons);
+    const signals = [settings.connect('changed::profile', onIdentityChanged)];
+    if (password) signals.push(settings.connect('changed::vpn-user', onIdentityChanged));
+    window.connect('close-request', () => {
+        closed = true;
+        cancelLookup();
+        for (const id of signals) settings.disconnect(id);
+        return false;
+    });
     refresh();
 }
 
 export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gnome') {
     const general = new Adw.PreferencesPage({title: 'General', icon_name: 'preferences-system-symbolic'});
     window.add(general);
-    connectionGroup(general, settings, window);
-    desktopAddressGroup(general, settings);
-    vpnRoutingGroup(general, settings, window, binary);
+    const actions = connectionGroup(general, settings, window);
+    desktopAddressGroup(general, settings, actions.addressChanged);
+    vpnRoutingGroup(general, settings, window, binary, actions.subnetChanged);
 
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
-    const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in',
-        description: 'Save your VPN password and optionally a TOTP seed in GNOME Keyring. With Use saved credentials on, Connect uses them and adds a fresh six-digit code when a seed is saved; otherwise prompts for the password. You can also save the password when prompted at sign-in.'});
+    const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in'});
     vpn.add(connection);
     vpn.add(keyring);
     window.add(vpn);
@@ -411,14 +498,22 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     }));
     entry(connection, settings, 'vpn-user', 'VPN username');
 
-    const algorithm = choice(keyring, 'Authenticator algorithm', ['SHA-1', 'SHA-256', 'SHA-512'], 0);
-    const period = new Adw.SpinRow({title: 'Authenticator period (seconds)',
+    toggle(keyring, settings, 'use-keyring', 'Use saved credentials',
+        'Saving a password or seed turns this on. Turn it off to enter a password and a code from a separate authenticator in NetworkManager.');
+    credential(keyring, settings, window, binary, {kind: 'saved-password'});
+
+    const authenticator = new Adw.PreferencesGroup({title: 'Authenticator (optional)',
+        description: 'Save a TOTP seed to add a six-digit code at sign-in. If the password is missing, you’ll be prompted for it.'});
+    vpn.add(authenticator);
+    const options = new Adw.ExpanderRow({title: 'Authenticator settings',
+        subtitle: 'Choose the algorithm and period before saving a seed.'});
+    const algorithm = new Adw.ComboRow({title: 'Algorithm', model: Gtk.StringList.new(['SHA-1', 'SHA-256', 'SHA-512'])});
+    const period = new Adw.SpinRow({title: 'Period (seconds)',
         adjustment: new Gtk.Adjustment({lower: 10, upper: 300, step_increment: 1, page_increment: 10, value: 30})});
-    keyring.add(period);
-    passwordCredential(keyring, settings, window, binary);
-    credential(keyring, settings, binary, {title: 'TOTP seed', kind: 'totp-seed', algorithm, period});
-    toggle(keyring, settings, 'use-keyring', 'Use saved credentials and password prompt',
-        'Uses the saved VPN password and TOTP seed from GNOME Keyring. Without a saved password or seed, or when a saved password was rejected, prompts for the password at sign-in.');
+    options.add_row(algorithm);
+    options.add_row(period);
+    authenticator.add(options);
+    credential(authenticator, settings, window, binary, {kind: 'totp-seed', algorithm, period});
 
     const desktop = new Adw.PreferencesPage({title: 'Remote Desktop', icon_name: 'video-display-symbolic'});
     window.add(desktop);
@@ -427,9 +522,11 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const port = new Adw.SpinRow({title: 'RDP port', adjustment: new Gtk.Adjustment({
         lower: 1, upper: 65535, step_increment: 1, page_increment: 100, value: settings.get_uint('port')})});
     port.connect('notify::value', () => settings.set_uint('port', Math.round(port.value)));
+    settings.connect('changed::port', () => port.value = settings.get_uint('port'));
     target.add(port);
     const auth = choice(target, 'Sign-in method', ['Classic Windows', 'Microsoft Entra'], settings.get_string('auth') === 'entra' ? 1 : 0);
     auth.connect('notify::selected', () => settings.set_string('auth', auth.selected === 1 ? 'entra' : 'classic'));
+    settings.connect('changed::auth', () => auth.selected = settings.get_string('auth') === 'entra' ? 1 : 0);
     entry(target, settings, 'rdp-user', 'Windows username or Entra email');
     const reuse = toggle(target, settings, 'reuse-entra-session', 'Reuse Microsoft sign-in',
         'Use the app’s private sign-in window. Microsoft controls how long its session can be reused.');
@@ -459,5 +556,6 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const edge = choice(appearance, 'Full-screen controls edge', ['Top', 'Left', 'Right'],
         edges.indexOf(settings.get_string('controls-edge')));
     edge.connect('notify::selected', () => settings.set_string('controls-edge', edges[edge.selected]));
+    settings.connect('changed::controls-edge', () => edge.selected = edges.indexOf(settings.get_string('controls-edge')));
 
 }

@@ -67,12 +67,9 @@ export class WindowEffects {
             // While the remote desktop has focus it receives GNOME's keyboard
             // shortcuts (Alt+Tab, Alt+F4, Super combinations, …). Only this
             // extension's own controls stay with GNOME.
-            [global.window_manager, global.window_manager.connect('filter-keybinding', (_, binding) => {
-                const pass = this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
-                    !bindings.includes(binding.get_name());
-                console.log(`vpn-rdp debug: filter ${binding.get_name()} pass=${pass} remoteFocus=${this._remoteKeyboardFocus} mode=${Main.actionMode} pid=${this._pid}`);
-                return pass;
-            })],
+            [global.window_manager, global.window_manager.connect('filter-keybinding', (_, binding) =>
+                this._remoteKeyboardFocus && Main.actionMode === Shell.ActionMode.NORMAL &&
+                !bindings.includes(binding.get_name()))],
             [Main.overview, Main.overview.connect('showing', () => this._update())],
             [Main.overview, Main.overview.connect('hidden', () => this._update())],
             [settings, settings.connect('changed', (_, key) => { if (effectKeys.has(key)) this._update(); })],
@@ -103,7 +100,6 @@ export class WindowEffects {
                 }
             }
         }
-        console.log(`vpn-rdp debug: pickWindow selected=${selected?.get_wm_class() ?? 'none'} windowPid=${this._pid} focused=${global.display.focus_window?.get_wm_class()}`);
         if (selected === this._window) return;
 
         this._detachWindow();
@@ -334,7 +330,6 @@ export class WindowEffects {
 
     _setRemoteKeyboardFocus(focused) {
         if (this._remoteKeyboardFocus === focused) return;
-        console.log(`vpn-rdp debug: remoteKeyboardFocus=${focused} pid=${this._pid} focused=${global.display.focus_window?.get_wm_class()}`);
         this._remoteKeyboardFocus = focused;
         if (this._inputSettings.get_strv('xkb-options').some(option => altShiftOptions.has(option)))
             this._keyboard.reapply();

@@ -1,7 +1,6 @@
 use crate::keyring;
 use crate::network::{
-    active_tunnel, interface_owns_default, nmcli, probe_destinations, probe_once, read,
-    verify_path,
+    active_tunnel, interface_owns_default, nmcli, probe_destinations, read, verify_path,
 };
 use crate::profile::{Profile, parse_split_route};
 use crate::vpn_sign_in;
@@ -29,22 +28,29 @@ pub const OBJECT_PATH: &str = "/io/github/vladimirmoushkov/VpnRdpGnome";
 #[serde(rename_all = "camelCase")]
 struct Settings {
     profile: PathBuf,
-    host: String,
-    #[serde(default)]
-    desktop_ip: Option<IpAddr>,
     #[serde(default)]
     vpn_subnet: String,
-    port: u16,
     vpn_user: String,
-    rdp_user: String,
-    auth: RdpAuth,
     use_keyring: bool,
-    #[serde(default)]
-    reuse_entra_session: bool,
     #[serde(default)]
     recover_vpn: bool,
     #[serde(default = "enabled_by_default")]
     resume_vpn: bool,
+    #[serde(flatten)]
+    desktop: DesktopSettings,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSettings {
+    host: String,
+    #[serde(default)]
+    desktop_ip: Option<IpAddr>,
+    port: u16,
+    rdp_user: String,
+    auth: RdpAuth,
+    #[serde(default)]
+    reuse_entra_session: bool,
     review_certificate: bool,
     #[serde(default = "enabled_by_default")]
     open_fullscreen: bool,
@@ -67,13 +73,93 @@ impl Settings {
             self.profile.is_absolute() && self.profile.is_file(),
             "Choose an OpenVPN profile in Preferences"
         );
-        validate_target(&self.host, self.desktop_ip, self.port)?;
+        self.desktop.validate()?;
         let subnet = self.vpn_subnet.trim();
         if subnet.is_empty() {
             return Ok(None);
         }
         parse_split_route(subnet).map(Some)
     }
+}
+
+impl DesktopSettings {
+    fn validate(&self) -> Result<()> {
+        validate_target(&self.host, self.desktop_ip, self.port)
+    }
+
+    fn validate_sign_in(&self) -> Result<()> {
+        ensure!(
+            !self.rdp_user.trim().is_empty(),
+            "Enter your Windows username or Entra email on the Remote Desktop tab."
+        );
+        if matches!(self.auth, RdpAuth::Entra) {
+            ensure!(
+                !self.host.is_empty() && self.host.parse::<IpAddr>().is_err(),
+                "Microsoft Entra requires the registered desktop hostname on the General tab."
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_target(&self) -> Result<DesktopTarget> {
+        desktop_target(&self.host, self.desktop_ip, self.port)
+    }
+
+    fn resolve_on_login(&self, intent: &VpnIntent) -> Result<DesktopTarget> {
+        if self.desktop_ip.is_some() {
+            return self.resolve_target();
+        }
+        // The system resolver can block while DNS is coming up. Let Disconnect
+        // end the session even when the lookup is still pending.
+        let host = self.host.clone();
+        let port = self.port;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(desktop_target(&host, None, port));
+        });
+        while !intent.cancelled() {
+            match receiver.recv_timeout(Duration::from_millis(200)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Desktop name lookup failed."),
+            }
+        }
+        bail!("VPN sign-in cancelled")
+    }
+
+    fn target_on_tunnel(
+        &self,
+        vpn_settings: &Self,
+        vpn_target: &DesktopTarget,
+        routes: &[IpNet],
+    ) -> Result<DesktopTarget> {
+        // Keep the addresses resolved before VPN sign-in when only the port or
+        // other desktop options changed.
+        let mut target =
+            if self.host == vpn_settings.host && self.desktop_ip == vpn_settings.desktop_ip {
+                let mut target = vpn_target.clone();
+                for destination in &mut target.destinations {
+                    destination.set_port(self.port);
+                }
+                target
+            } else {
+                self.resolve_target()?
+            };
+        target
+            .destinations
+            .retain(|destination| routes.iter().any(|route| route.contains(&destination.ip())));
+        ensure!(
+            !target.destinations.is_empty(),
+            "The desktop address is outside the active VPN routes. Reconnect the VPN to use it."
+        );
+        Ok(target)
+    }
+}
+
+#[derive(Clone)]
+struct DesktopTarget {
+    identity: String,
+    destinations: Vec<SocketAddr>,
 }
 
 fn validate_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<()> {
@@ -84,7 +170,7 @@ fn validate_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn desktop_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<(String, Vec<SocketAddr>)> {
+fn desktop_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<DesktopTarget> {
     let addresses = match ip {
         Some(ip) => vec![SocketAddr::new(ip, port)],
         None => (host, port).to_socket_addrs().with_context(||
@@ -114,7 +200,10 @@ fn desktop_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<(String, 
         );
         host.to_owned()
     };
-    Ok((identity, addresses))
+    Ok(DesktopTarget {
+        identity,
+        destinations: addresses,
+    })
 }
 
 fn vpn_routes(destinations: &[SocketAddr], subnet: Option<IpNet>) -> Vec<IpNet> {
@@ -129,77 +218,18 @@ fn vpn_routes(destinations: &[SocketAddr], subnet: Option<IpNet>) -> Vec<IpNet> 
 }
 
 #[cfg(test)]
-mod stall_tests {
-    use super::*;
-
-    /// A watch started long enough ago that its grace window has passed.
-    fn past_grace() -> (Instant, Instant) {
-        let started = Instant::now() - STALL_GRACE - Duration::from_secs(1);
-        (started, started + STALL_GRACE + Duration::from_secs(1))
-    }
-
-    #[test]
-    fn a_success_resets_the_failure_count() {
-        let (started, now) = past_grace();
-        let mut watch = StallWatch::new(started);
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-        assert_eq!(watch.observe(true, true, now), StallAction::Healthy);
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-        assert_eq!(watch.observe(false, true, now), StallAction::Stall);
-    }
-
-    #[test]
-    fn three_consecutive_failures_stall_the_tunnel() {
-        let (started, now) = past_grace();
-        let mut watch = StallWatch::new(started);
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-        assert_eq!(watch.observe(false, true, now), StallAction::Stall);
-    }
-
-    #[test]
-    fn a_down_underlying_network_is_not_a_stall() {
-        let (started, now) = past_grace();
-        let mut watch = StallWatch::new(started);
-        for _ in 0..10 {
-            assert_eq!(watch.observe(false, false, now), StallAction::NetworkProblem);
-        }
-        // Recovery of the network alone does not instantly condemn the tunnel.
-        assert_eq!(watch.observe(false, true, now), StallAction::Wait);
-    }
-
-    #[test]
-    fn the_grace_period_ignores_early_failures() {
-        let now = Instant::now();
-        let mut watch = StallWatch::new(now);
-        for _ in 0..10 {
-            assert_eq!(
-                watch.observe(false, true, now + STALL_GRACE / 2),
-                StallAction::Wait
-            );
-        }
-        // After the grace window the same failures count.
-        assert_eq!(
-            watch.observe(false, true, now + STALL_GRACE + Duration::from_secs(1)),
-            StallAction::Wait
-        );
-    }
-}
-
-#[cfg(test)]
 mod target_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn explicit_ip_supplies_the_route_without_resolving_the_rdp_identity() {
         let ip = "10.20.30.40".parse().unwrap();
-        let (identity, endpoints) = desktop_target("unresolved.invalid", Some(ip), 3389).unwrap();
-        assert_eq!(identity, "unresolved.invalid");
-        assert_eq!(endpoints, ["10.20.30.40:3389".parse().unwrap()]);
+        let target = desktop_target("unresolved.invalid", Some(ip), 3389).unwrap();
+        assert_eq!(target.identity, "unresolved.invalid");
+        assert_eq!(target.destinations, ["10.20.30.40:3389".parse().unwrap()]);
         assert_eq!(
-            vpn_routes(&endpoints, None),
+            vpn_routes(&target.destinations, None),
             ["10.20.30.40/32".parse().unwrap()]
         );
     }
@@ -208,10 +238,10 @@ mod target_tests {
     fn vpn_can_route_to_an_ip_without_an_rdp_hostname() {
         let ip = "fd00::123".parse().unwrap();
         assert!(validate_target("", Some(ip), 3389).is_ok());
-        let (identity, endpoints) = desktop_target("", Some(ip), 3389).unwrap();
-        assert_eq!(identity, "fd00::123");
+        let target = desktop_target("", Some(ip), 3389).unwrap();
+        assert_eq!(target.identity, "fd00::123");
         assert_eq!(
-            vpn_routes(&endpoints, None),
+            vpn_routes(&target.destinations, None),
             ["fd00::123/128".parse().unwrap()]
         );
         assert!(desktop_target("", Some("127.0.0.1".parse().unwrap()), 3389).is_err());
@@ -284,6 +314,204 @@ mod target_tests {
         let error = ensure_password_prompt_allowed(true, false).unwrap_err();
         assert!(error.to_string().contains("Choose Connect VPN"));
     }
+
+    fn connected_manager() -> (Manager, mpsc::Receiver<DesktopRequest>, Arc<VpnIntent>) {
+        let manager = Manager::default();
+        let (commands, receiver) = mpsc::channel();
+        let intent = Arc::new(VpnIntent::default());
+        {
+            let mut state = manager.status.lock().unwrap();
+            state.vpn = "connected";
+            state.session = Some(Session {
+                desktop_requests: commands,
+                intent: intent.clone(),
+            });
+        }
+        (manager, receiver, intent)
+    }
+
+    fn vpn_settings() -> Settings {
+        serde_json::from_value(vpn_config()).unwrap()
+    }
+
+    fn vpn_config() -> serde_json::Value {
+        json!({
+            "profile": "/tmp/work.ovpn",
+            "host": "desktop.example.invalid",
+            "desktopIp": "10.20.30.40",
+            "port": 3389,
+            "vpnUser": "vpn-user",
+            "rdpUser": "original-user",
+            "auth": "classic",
+            "useKeyring": false,
+            "reviewCertificate": false,
+            "multimon": false,
+            "clipboard": false,
+            "securityKeys": false,
+            "windowScale": 1.5,
+        })
+    }
+
+    #[test]
+    fn incomplete_desktop_sign_in_is_rejected_before_connection_work() {
+        let profile = tempfile::NamedTempFile::new().unwrap();
+        let mut config = vpn_config();
+        config["profile"] = json!(profile.path());
+        let manager = Manager::default();
+        let (connected, receiver, _) = connected_manager();
+        for (user, auth, host, expected) in [
+            ("  ", "classic", "", "username"),
+            ("user", "entra", "", "hostname"),
+            ("user", "entra", "10.20.30.40", "hostname"),
+        ] {
+            config["rdpUser"] = json!(user);
+            config["auth"] = json!(auth);
+            config["host"] = json!(host);
+            let settings: Settings = serde_json::from_value(config.clone()).unwrap();
+            assert!(settings.validate().is_ok(), "VPN-only setup is valid");
+            let payload = config.to_string();
+            let error = manager.connect_and_open_desktop(&payload).unwrap_err();
+            assert!(error.to_string().contains(expected));
+            let error = connected.open_desktop_with_settings(&payload).unwrap_err();
+            assert!(error.to_string().contains(expected));
+            assert_eq!(manager.get_status().0, "off");
+            assert_eq!(connected.get_status().1, "closed");
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn login_waits_for_network_before_each_dns_attempt_and_honors_cancel() {
+        let status = Mutex::new(State::default());
+        let waits = std::cell::Cell::new(0);
+        let mut attempts = 0;
+        let target = resolve_login_target(
+            &status,
+            |_| {
+                waits.set(waits.get() + 1);
+                true
+            },
+            || {
+                attempts += 1;
+                assert_eq!(waits.get(), attempts);
+                if attempts == 1 {
+                    return Err(std::io::Error::other("DNS unavailable").into());
+                }
+                vpn_settings().desktop.resolve_target()
+            },
+        )
+        .unwrap();
+        assert_eq!(target.identity, "desktop.example.invalid");
+        assert_eq!(attempts, 2);
+
+        assert!(
+            resolve_login_target(&status, |_| false, || panic!("cancelled before DNS")).is_err()
+        );
+    }
+
+    #[test]
+    fn a_saved_password_works_without_an_authenticator_seed() {
+        let status = Mutex::new(State::default());
+        let sign_in = SavedSignIn {
+            password: Zeroizing::new("test-only-password".into()),
+            seed: None,
+        };
+        let credential = sign_in.credential(&status, || false).unwrap();
+        assert_eq!(credential.as_str(), "test-only-password");
+        assert!(!status.lock().unwrap().message.contains("code"));
+    }
+
+    #[test]
+    fn connected_desktop_request_uses_current_settings() {
+        let (manager, receiver, intent) = connected_manager();
+        let vpn_settings = vpn_settings();
+        let vpn_target = vpn_settings.desktop.resolve_target().unwrap();
+        let routes = vpn_routes(&vpn_target.destinations, None);
+
+        manager
+            .open_desktop_with_settings(
+                &json!({
+                    "host": "desktop.example.invalid",
+                    "desktopIp": "10.20.30.40",
+                    "port": 3390,
+                    "rdpUser": "new-user@example.invalid",
+                    "auth": "entra",
+                    "reuseEntraSession": true,
+                    "reviewCertificate": true,
+                    "openFullscreen": false,
+                    "multimon": true,
+                    "clipboard": true,
+                    "securityKeys": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        assert_eq!(manager.get_status().0, "connected");
+        let request = receiver.try_recv().unwrap();
+        let settings = request.config.settings(&vpn_settings.desktop, &intent);
+        assert_eq!(settings.rdp_user, "new-user@example.invalid");
+        assert!(matches!(settings.auth, RdpAuth::Entra));
+        assert!(settings.reuse_entra_session && settings.review_certificate);
+        assert!(settings.multimon && settings.clipboard && settings.security_keys);
+        assert!(!settings.open_fullscreen);
+        assert_eq!(settings.window_scale, Some(1.5));
+        let target = settings
+            .target_on_tunnel(&vpn_settings.desktop, &vpn_target, &routes)
+            .unwrap();
+        assert_eq!(target.identity, "desktop.example.invalid");
+        assert_eq!(target.destinations, ["10.20.30.40:3390".parse().unwrap()]);
+    }
+
+    #[test]
+    fn changing_desktop_addresses_respects_the_active_vpn_routes() {
+        let settings = vpn_settings().desktop;
+        let vpn_target = settings.resolve_target().unwrap();
+        let next = DesktopSettings {
+            host: "other.example.invalid".into(),
+            desktop_ip: Some("10.20.30.41".parse().unwrap()),
+            ..settings.clone()
+        };
+        let desktop_only_routes = vpn_routes(&vpn_target.destinations, None);
+        let error = next
+            .target_on_tunnel(&settings, &vpn_target, &desktop_only_routes)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("outside the active VPN routes"));
+
+        let subnet_routes = vpn_routes(
+            &vpn_target.destinations,
+            Some("10.20.30.0/24".parse().unwrap()),
+        );
+        let target = next
+            .target_on_tunnel(&settings, &vpn_target, &subnet_routes)
+            .unwrap();
+        assert_eq!(target.identity, "other.example.invalid");
+        assert_eq!(target.destinations, ["10.20.30.41:3389".parse().unwrap()]);
+    }
+
+    #[test]
+    fn closing_a_queued_desktop_request_cancels_the_launch() {
+        let (manager, receiver, intent) = connected_manager();
+
+        manager.open_desktop_in_mode(true).unwrap();
+        let request = receiver.try_recv().unwrap();
+        assert!(matches!(request.config, DesktopConfig::Session(Some(true))));
+        assert!(!intent.desktop_cancelled());
+
+        manager.close_desktop().unwrap();
+        assert!(intent.desktop_cancelled());
+        assert_eq!(manager.get_status().0, "connected");
+        assert!(manager.open_desktop().is_err());
+
+        desktop_closed(&manager.status);
+        manager.open_desktop().unwrap();
+        assert!(!intent.desktop_cancelled());
+
+        manager.disconnect();
+        assert!(intent.desktop_cancelled());
+        assert_eq!(manager.get_status().0, "disconnecting");
+    }
 }
 
 #[derive(Default)]
@@ -316,13 +544,46 @@ impl Default for State {
 }
 
 struct Session {
-    commands: mpsc::Sender<DesktopAction>,
+    desktop_requests: mpsc::Sender<DesktopRequest>,
     intent: Arc<VpnIntent>,
 }
 
-enum DesktopAction {
-    Open(Instant, Option<bool>),
-    Close,
+impl Session {
+    fn request_desktop(&self, config: DesktopConfig) -> zbus::fdo::Result<()> {
+        *self.intent.cancel_desktop.lock().unwrap() = false;
+        self.desktop_requests
+            .send(DesktopRequest {
+                requested: Instant::now(),
+                config,
+            })
+            .map_err(|_| zbus::fdo::Error::Failed("VPN is closing".into()))
+    }
+}
+
+struct DesktopRequest {
+    requested: Instant,
+    config: DesktopConfig,
+}
+
+enum DesktopConfig {
+    Session(Option<bool>),
+    Current(DesktopSettings),
+}
+
+impl DesktopConfig {
+    fn settings(self, session: &DesktopSettings, intent: &VpnIntent) -> DesktopSettings {
+        match self {
+            Self::Session(fullscreen) => DesktopSettings {
+                open_fullscreen: fullscreen.unwrap_or(session.open_fullscreen),
+                reuse_entra_session: intent.reuse_entra_session(),
+                ..session.clone()
+            },
+            Self::Current(settings) => DesktopSettings {
+                window_scale: settings.window_scale.or(session.window_scale),
+                ..settings
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,6 +593,7 @@ enum StartMode {
     Login,
 }
 
+#[derive(Default)]
 struct VpnIntent {
     cancelled: AtomicBool,
     recover: AtomicBool,
@@ -339,6 +601,7 @@ struct VpnIntent {
     reuse_entra_session: AtomicBool,
     sleeping: AtomicBool,
     woke: AtomicBool,
+    cancel_desktop: Arc<Mutex<bool>>,
 }
 
 impl VpnIntent {
@@ -352,6 +615,10 @@ impl VpnIntent {
 
     fn reuse_entra_session(&self) -> bool {
         self.reuse_entra_session.load(Ordering::Relaxed)
+    }
+
+    fn desktop_cancelled(&self) -> bool {
+        *self.cancel_desktop.lock().unwrap()
     }
 }
 
@@ -413,6 +680,7 @@ impl Manager {
         let mut state = self.status.lock().unwrap();
         if let Some(session) = &state.session {
             session.intent.cancelled.store(true, Ordering::Relaxed);
+            *session.intent.cancel_desktop.lock().unwrap() = true;
             state.vpn = "disconnecting";
             state.message = "Closing the VPN…".into();
             state.error = false;
@@ -420,15 +688,30 @@ impl Manager {
     }
 
     fn open_desktop(&self) -> zbus::fdo::Result<()> {
-        self.desktop_action(DesktopAction::Open(Instant::now(), None))
+        self.request_desktop(DesktopConfig::Session(None))
     }
 
     fn open_desktop_in_mode(&self, fullscreen: bool) -> zbus::fdo::Result<()> {
-        self.desktop_action(DesktopAction::Open(Instant::now(), Some(fullscreen)))
+        self.request_desktop(DesktopConfig::Session(Some(fullscreen)))
+    }
+
+    fn open_desktop_with_settings(&self, config: &str) -> zbus::fdo::Result<()> {
+        let settings: DesktopSettings = serde_json::from_str(config)
+            .map_err(|_| zbus::fdo::Error::InvalidArgs("Invalid Remote Desktop settings".into()))?;
+        settings.validate().map_err(dbus_error)?;
+        settings.validate_sign_in().map_err(dbus_error)?;
+        self.request_desktop(DesktopConfig::Current(settings))
     }
 
     fn close_desktop(&self) -> zbus::fdo::Result<()> {
-        self.desktop_action(DesktopAction::Close)
+        let state = self.status.lock().unwrap();
+        if let Some(session) = &state.session
+            && state.vpn == "connected"
+        {
+            *session.intent.cancel_desktop.lock().unwrap() = true;
+            return Ok(());
+        }
+        Err(zbus::fdo::Error::Failed("Connect the VPN first".into()))
     }
 }
 
@@ -438,6 +721,9 @@ impl Manager {
             zbus::fdo::Error::InvalidArgs("Invalid VPN or Remote Desktop settings".into())
         })?;
         let subnet = settings.validate().map_err(dbus_error)?;
+        if mode == StartMode::Desktop {
+            settings.desktop.validate_sign_in().map_err(dbus_error)?;
+        }
         let mut state = self.status.lock().unwrap();
         if state.session.is_some() {
             if mode == StartMode::Login {
@@ -447,17 +733,15 @@ impl Manager {
                 "VPN is already starting or connected".into(),
             ));
         }
-        let (commands, receiver) = mpsc::channel();
+        let (desktop_requests, receiver) = mpsc::channel();
         let intent = Arc::new(VpnIntent {
-            cancelled: AtomicBool::new(false),
             recover: AtomicBool::new(settings.recover_vpn),
             resume: AtomicBool::new(settings.resume_vpn),
-            reuse_entra_session: AtomicBool::new(settings.reuse_entra_session),
-            sleeping: AtomicBool::new(false),
-            woke: AtomicBool::new(false),
+            reuse_entra_session: AtomicBool::new(settings.desktop.reuse_entra_session),
+            ..VpnIntent::default()
         });
         state.session = Some(Session {
-            commands,
+            desktop_requests,
             intent: intent.clone(),
         });
         state.vpn = "connecting";
@@ -491,31 +775,25 @@ impl Manager {
         Ok(())
     }
 
-    fn desktop_action(&self, action: DesktopAction) -> zbus::fdo::Result<()> {
+    fn request_desktop(&self, config: DesktopConfig) -> zbus::fdo::Result<()> {
         let mut state = self.status.lock().unwrap();
         if let Some(session) = &state.session
             && state.vpn == "connected"
         {
-            let opening = matches!(action, DesktopAction::Open(..));
-            if opening && session.intent.sleeping.load(Ordering::SeqCst) {
+            if session.intent.sleeping.load(Ordering::SeqCst) {
                 return Err(zbus::fdo::Error::Failed(
                     "Wait for the VPN to resume".into(),
                 ));
             }
-            if opening && state.rdp != "closed" {
+            if state.rdp != "closed" {
                 return Err(zbus::fdo::Error::Failed(
                     "Remote Desktop is already opening or open".into(),
                 ));
             }
-            session
-                .commands
-                .send(action)
-                .map_err(|_| zbus::fdo::Error::Failed("VPN is closing".into()))?;
-            if opening {
-                state.rdp = "opening";
-                state.message = "Checking the route to Remote Desktop…".into();
-                state.error = false;
-            }
+            session.request_desktop(config)?;
+            state.rdp = "opening";
+            state.message = "Checking the route to Remote Desktop…".into();
+            state.error = false;
             return Ok(());
         }
         Err(zbus::fdo::Error::Failed("Connect the VPN first".into()))
@@ -563,6 +841,145 @@ pub fn serve() -> Result<()> {
     }
 }
 
+#[derive(Default)]
+struct ProgressNotifications {
+    message: String,
+    error: bool,
+    vpn: &'static str,
+    rdp: &'static str,
+    remind_at: Option<Instant>,
+}
+
+impl ProgressNotifications {
+    fn update(&mut self, state: &State, now: Instant) -> Option<(String, bool)> {
+        if self.message == state.message
+            && self.error == state.error
+            && self.vpn == state.vpn
+            && self.rdp == state.rdp
+        {
+            if self.remind_at.is_some_and(|deadline| now >= deadline) {
+                self.remind_at = None;
+                return Some((
+                    format!("{}\nThis step is still in progress.", self.message),
+                    false,
+                ));
+            }
+            return None;
+        }
+
+        let busy = matches!(state.vpn, "connecting" | "recovering" | "disconnecting")
+            || state.rdp == "opening";
+        let actionable = [
+            "Enter",
+            "Complete",
+            "Review",
+            "The saved password was rejected",
+        ]
+        .iter()
+        .any(|prefix| state.message.starts_with(prefix));
+        let phase = state.vpn != self.vpn && state.vpn != "disconnecting";
+        let opened =
+            matches!(state.rdp, "open" | "signed-in") && !matches!(self.rdp, "open" | "signed-in");
+        let closed = state.rdp == "closed" && self.rdp == "opening";
+        let message_changed = state.message != self.message || self.error != state.error;
+        let announce =
+            phase || opened || closed || (message_changed && (actionable || state.error));
+
+        // Remember every observed transition, including progress shown only in the menu.
+        self.message.clone_from(&state.message);
+        self.error = state.error;
+        self.vpn = state.vpn;
+        self.rdp = state.rdp;
+        self.remind_at = (busy && !state.error && !actionable && !state.message.is_empty())
+            .then(|| now + Duration::from_secs(20));
+        (announce && !state.message.is_empty()).then(|| (self.message.clone(), self.error))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_polls_announce_each_prompt_and_error_once() {
+    let mut progress = ProgressNotifications::default();
+    let mut state = State {
+        vpn: "connected",
+        rdp: "opening",
+        message: "Review the Remote Desktop certificate…".into(),
+        ..State::default()
+    };
+    let start = Instant::now();
+    for prompt in [
+        "Review the Remote Desktop certificate…",
+        "Complete sign-in…",
+        "Enter a password…",
+    ] {
+        state.message = prompt.into();
+        assert_eq!(progress.update(&state, start), Some((prompt.into(), false)));
+        assert!(
+            progress
+                .update(&state, start + Duration::from_millis(300))
+                .is_none()
+        );
+        assert!(
+            progress
+                .update(&state, start + Duration::from_secs(30))
+                .is_none()
+        );
+    }
+
+    state.message = "Sign-in failed".into();
+    state.error = true;
+    assert_eq!(
+        progress.update(&state, start),
+        Some((state.message.clone(), true))
+    );
+    assert!(progress.update(&state, start).is_none());
+    state.error = false;
+    state.message = "Checking the route…".into();
+    assert!(progress.update(&state, start).is_none());
+    state.message = "Sign-in failed".into();
+    state.error = true;
+    assert!(progress.update(&state, start).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn slow_steps_get_one_reminder_and_reset_on_progress() {
+    let mut progress = ProgressNotifications::default();
+    let mut state = State {
+        vpn: "connecting",
+        message: "Checking the VPN server name…".into(),
+        ..State::default()
+    };
+    let start = Instant::now();
+    assert!(progress.update(&state, start).is_some());
+    assert!(
+        progress
+            .update(&state, start + Duration::from_secs(19))
+            .is_none()
+    );
+    assert!(
+        progress
+            .update(&state, start + Duration::from_secs(20))
+            .is_some()
+    );
+    assert!(
+        progress
+            .update(&state, start + Duration::from_secs(40))
+            .is_none()
+    );
+    state.message = "Preparing the VPN connection…".into();
+    assert!(
+        progress
+            .update(&state, start + Duration::from_secs(41))
+            .is_none()
+    );
+    assert!(
+        progress
+            .update(&state, start + Duration::from_secs(61))
+            .is_some()
+    );
+}
+
 fn announce_progress(
     connection: &zbus::blocking::Connection,
     status: &Mutex<State>,
@@ -581,66 +998,18 @@ fn announce_progress(
             return;
         }
     };
-    let mut last_message = String::new();
-    let mut last_error = false;
-    let mut last_vpn = String::new();
-    let mut last_rdp = String::new();
-    let mut changed_at = Instant::now();
-    let mut reminded = false;
+    let mut progress = ProgressNotifications::default();
     let mut notification = 0u32;
     while !stopping.load(Ordering::Relaxed) {
-        let (message, busy, error, vpn, rdp) = {
-            let state = status.lock().unwrap();
-            (
-                state.message.clone(),
-                matches!(state.vpn, "connecting" | "recovering" | "disconnecting")
-                    || state.rdp == "opening",
-                state.error,
-                state.vpn.to_owned(),
-                state.rdp.to_owned(),
-            )
-        };
-        let changed = message != last_message || error != last_error;
-        if changed {
-            changed_at = Instant::now();
-            reminded = false;
-            last_message = message.clone();
-        }
-        // Detail messages keep flowing into the menu without a bubble per step.
-        // A bubble appears only for a prompt needing action, a VPN phase change,
-        // Remote Desktop opening or failing, a new error, the session outcome,
-        // or a step stuck long enough to remind about.
-        let actionable = ["Enter", "Complete", "Review"]
-            .iter()
-            .any(|prefix| message.starts_with(prefix));
-        let phase = vpn != last_vpn && vpn != "disconnecting";
-        let rdp_opened = rdp == "open" && last_rdp != "open";
-        let rdp_failed = rdp == "closed" && last_rdp == "opening";
-        let last_vpn_was_off = last_vpn.is_empty() || last_vpn == "off";
-        let finished = vpn == "off" && !last_vpn_was_off;
-        let error_new = error && !last_error;
-        let remind = !error
-            && busy
-            && !reminded
-            && changed_at.elapsed() >= Duration::from_secs(20)
-            && !actionable;
-        last_vpn = vpn;
-        last_rdp = rdp;
-        if (actionable || phase || rdp_opened || rdp_failed || error_new || finished || remind)
-            && !message.is_empty()
-        {
-            eprintln!(
-                "vpn-rdp announce: actionable={actionable} phase={phase} opened={rdp_opened} \
-                 failed={rdp_failed} finished={finished} remind={remind} message={message:?}"
-            );
-            let mut body = message
+        let update = progress.update(&status.lock().unwrap(), Instant::now());
+        if let Some((message, error)) = update {
+            if error {
+                eprintln!("VPN Remote Desktop: {message}");
+            }
+            let body = message
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
-            if remind {
-                body.push_str("\nThis step is still in progress.");
-                reminded = true;
-            }
             let hints = if error {
                 std::collections::HashMap::from([("urgency", zbus::zvariant::Value::from(2u8))])
             } else {
@@ -663,7 +1032,6 @@ fn announce_progress(
                 Ok(id) => notification = id,
                 Err(call_error) => eprintln!("Could not send notification: {call_error}"),
             }
-            last_error = error;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -744,22 +1112,26 @@ enum DesktopStage {
 
 #[derive(Clone)]
 struct DesktopOptions {
-    fullscreen: bool,
+    settings: DesktopSettings,
+    identity: String,
     reuse_entra_session: bool,
     entra_socket: Option<PathBuf>,
+    cancel: Arc<Mutex<bool>>,
 }
 
 impl DesktopOptions {
-    fn new(settings: &Settings, intent: &VpnIntent, fullscreen: bool) -> Self {
+    fn new(settings: DesktopSettings, identity: String, intent: &VpnIntent) -> Self {
         let reuse_entra_session =
-            matches!(settings.auth, RdpAuth::Entra) && intent.reuse_entra_session();
+            matches!(settings.auth, RdpAuth::Entra) && settings.reuse_entra_session;
         let entra_socket = reuse_entra_session
             .then(crate::rdp_ui::entra_socket)
             .flatten();
         Self {
-            fullscreen,
+            settings,
+            identity,
             reuse_entra_session,
             entra_socket,
+            cancel: intent.cancel_desktop.clone(),
         }
     }
 }
@@ -854,7 +1226,8 @@ impl RemoteDesktop {
         }
     }
 
-    fn next_stage(&self, settings: &Settings) -> Option<DesktopStage> {
+    fn next_stage(&self) -> Option<DesktopStage> {
+        let settings = &self.options.settings;
         match self.stage {
             DesktopStage::Connect | DesktopStage::ConnectAfterReview
                 if self.needs_system_browser
@@ -918,19 +1291,26 @@ fn run_session(
     settings: &Settings,
     subnet: Option<IpNet>,
     status: &Mutex<State>,
-    receiver: mpsc::Receiver<DesktopAction>,
+    receiver: mpsc::Receiver<DesktopRequest>,
     intent: &VpnIntent,
     mode: StartMode,
 ) -> Result<()> {
     let login = mode == StartMode::Login;
     let mut desktop_deadline =
         (mode == StartMode::Desktop).then(|| Instant::now() + Duration::from_secs(120));
-    let (identity, destinations) =
-        desktop_target(&settings.host, settings.desktop_ip, settings.port)?;
-    let routes = vpn_routes(&destinations, subnet);
+    let target = if login {
+        resolve_login_target(
+            status,
+            |when| wait_for_uplink(when, || intent.cancelled()),
+            || settings.desktop.resolve_on_login(intent),
+        )?
+    } else {
+        settings.desktop.resolve_target()?
+    };
+    let routes = vpn_routes(&target.destinations, subnet);
     let mut recovering = false;
     let mut resuming = false;
-    let mut retry_at = Instant::now();
+    let mut retry_at = None;
     loop {
         let background = (login || recovering) && !resuming;
         let interactive = !login && !recovering && !resuming;
@@ -939,7 +1319,12 @@ fn run_session(
                 || (recovering
                     && !(intent.recover() || (resuming && intent.resume.load(Ordering::Relaxed))))
         };
-        if (login || recovering) && !wait_for_uplink(retry_at, cancelled) {
+        if let Some(when) = retry_at
+            && !wait_for_uplink(when, cancelled)
+        {
+            return Ok(());
+        }
+        if cancelled() {
             return Ok(());
         }
         let vpn = match connect_vpn(
@@ -952,7 +1337,7 @@ fn run_session(
         ) {
             Ok(Some(tunnel)) => tunnel,
             Ok(None) => {
-                retry_at = Instant::now() + Duration::from_secs(5);
+                retry_at = Some(Instant::now() + Duration::from_secs(5));
                 notify(
                     status,
                     "Waiting for the network before signing in to the VPN…",
@@ -964,7 +1349,7 @@ fn run_session(
                 if (login || recovering) && error.is::<crate::profile::ServerNameUnresolved>() =>
             {
                 notify(status, format!("{error} Retrying shortly…"));
-                retry_at = Instant::now() + Duration::from_secs(15);
+                retry_at = Some(Instant::now() + Duration::from_secs(15));
                 continue;
             }
             Err(error) => return Err(error),
@@ -995,47 +1380,35 @@ fn run_session(
                 && !intent.woke.load(Ordering::SeqCst)
                 && let Some(session) = &state.session
                 && session
-                    .commands
-                    .send(DesktopAction::Open(
-                        Instant::now(),
-                        Some(settings.open_fullscreen),
-                    ))
+                    .request_desktop(DesktopConfig::Session(None))
                     .is_ok()
             {
                 state.rdp = "opening";
                 state.message = "VPN connected. Checking the route to Remote Desktop…".into();
             }
         }
-        let stalled = match watch_vpn(
-            settings,
-            &identity,
-            &destinations,
+        let after_sleep = match watch_vpn(
+            &settings.desktop,
+            &target,
+            &routes,
             &vpn,
             status,
             &receiver,
             intent,
         )? {
             WatchOutcome::Cancelled => return Ok(()),
-            WatchOutcome::Stalled => true,
-            WatchOutcome::Lost { after_sleep } => {
-                resuming = after_sleep && intent.resume.load(Ordering::Relaxed);
-                false
-            }
+            WatchOutcome::Lost { after_sleep } => after_sleep,
         };
-        if !stalled && !resuming && !intent.recover() {
+        resuming = after_sleep && intent.resume.load(Ordering::Relaxed);
+        if !resuming && !intent.recover() {
             bail!("VPN connection lost. Connect the VPN again when the network is available.");
-        }
-        if stalled && !intent.recover() {
-            bail!("VPN stalled. Connect the VPN again when the network is available.");
         }
         {
             let mut state = status.lock().unwrap();
             state.vpn = "recovering";
             state.rdp = "closed";
             state.window_pid = 0;
-            state.message = if stalled {
-                "VPN stalled. Reconnecting with a fresh tunnel…"
-            } else if resuming {
+            state.message = if resuming {
                 "Restoring the VPN after sleep…"
             } else {
                 "VPN connection lost. Waiting for the network to recover…"
@@ -1045,79 +1418,84 @@ fn run_session(
         }
         drop(vpn);
         recovering = true;
-        retry_at = Instant::now() + Duration::from_secs(3);
+        retry_at = Some(Instant::now() + Duration::from_secs(3));
     }
 }
 
-fn network_available() -> bool {
-    read(nmcli().args(["-t", "-f", "STATE", "general"])).is_ok_and(|output| {
-        matches!(
-            output.trim(),
-            "connected" | "connected (local only)" | "connected (site only)"
-        )
-    })
+const UPLINK_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+fn resolve_login_target(
+    status: &Mutex<State>,
+    wait: impl Fn(Instant) -> bool,
+    mut resolve: impl FnMut() -> Result<DesktopTarget>,
+) -> Result<DesktopTarget> {
+    let mut next = Instant::now();
+    let mut retries = 0;
+    loop {
+        ensure!(wait(next), "VPN sign-in cancelled");
+        match resolve() {
+            Err(error) if error.is::<std::io::Error>() && retries < 3 => {
+                notify(status, "Waiting for DNS to resolve the desktop hostname…");
+                retries += 1;
+                next = Instant::now() + Duration::from_secs(5);
+            }
+            result => return result,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UplinkState {
+    Up,
+    Down,
+    Unknown,
+}
+
+fn parse_uplink_state(output: &str) -> UplinkState {
+    match output.trim() {
+        "connected" | "connected (local only)" | "connected (site only)" => UplinkState::Up,
+        "asleep" | "disconnected" | "disconnecting" => UplinkState::Down,
+        _ => UplinkState::Unknown,
+    }
+}
+
+fn uplink_state() -> UplinkState {
+    match read(nmcli().args(["-t", "-f", "STATE", "general"])) {
+        Ok(output) => parse_uplink_state(&output),
+        Err(_) => UplinkState::Unknown,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_reported_disconnections_mark_the_uplink_down() {
+    for state in ["asleep", "disconnected", "disconnecting"] {
+        assert_eq!(parse_uplink_state(state), UplinkState::Down);
+    }
+    for state in [
+        "connected\n",
+        "connected (site only)",
+        "connected (local only)",
+    ] {
+        assert_eq!(parse_uplink_state(state), UplinkState::Up);
+    }
+    for state in ["", "unknown", "connecting"] {
+        assert_eq!(parse_uplink_state(state), UplinkState::Unknown);
+    }
 }
 
 fn wait_for_uplink(retry_at: Instant, cancelled: impl Fn() -> bool) -> bool {
     let mut check_at = retry_at;
     while !cancelled() {
         if Instant::now() >= check_at {
-            if network_available() {
+            if uplink_state() == UplinkState::Up {
                 return true;
             }
-            check_at = Instant::now() + Duration::from_secs(3);
+            check_at = Instant::now() + UPLINK_CHECK_INTERVAL;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     false
-}
-
-/// Watches the tunnel data plane while NetworkManager still reports it
-/// active. A tunnel whose probes keep failing with the underlying network
-/// up is stalled: tear it down and let the recovery loop rebuild it.
-const STALL_PROBE_INTERVAL: Duration = Duration::from_secs(15);
-const STALL_GRACE: Duration = Duration::from_secs(30);
-const STALL_FAILURES: u32 = 3;
-
-#[derive(Debug, PartialEq)]
-enum StallAction {
-    Healthy,
-    Wait,
-    NetworkProblem,
-    Stall,
-}
-
-#[derive(Debug)]
-struct StallWatch {
-    failures: u32,
-    started: Instant,
-}
-
-impl StallWatch {
-    fn new(now: Instant) -> Self {
-        StallWatch { failures: 0, started: now }
-    }
-
-    fn observe(&mut self, probe_ok: bool, network_up: bool, now: Instant) -> StallAction {
-        if probe_ok {
-            self.failures = 0;
-            return StallAction::Healthy;
-        }
-        if !network_up {
-            // The underlying network owns this failure; recovery waits for it.
-            self.failures = 0;
-            return StallAction::NetworkProblem;
-        }
-        if now.duration_since(self.started) < STALL_GRACE {
-            return StallAction::Wait;
-        }
-        self.failures += 1;
-        if self.failures >= STALL_FAILURES {
-            StallAction::Stall
-        } else {
-            StallAction::Wait
-        }
-    }
 }
 
 struct VpnTunnel {
@@ -1151,7 +1529,7 @@ fn connect_vpn(
         Some(&runtime_dir()?),
     )?;
     let (saved_sign_in, remember_failed, retry_without_prompt) = if settings.use_keyring {
-        credential_with_saved_code(settings, status, cancelled, interactive)?
+        saved_sign_in(settings, status, cancelled, interactive)?
     } else {
         (None, false, true)
     };
@@ -1171,32 +1549,26 @@ fn connect_vpn(
     notify(status, "Preparing the VPN connection…");
     profile.import(true)?;
     let profile = Registered(profile);
-    let used_saved_code = saved_sign_in.is_some();
-    let credential = if let Some((password, seed)) = saved_sign_in {
-        notify(status, "Preparing a fresh VPN authenticator code…");
-        let mut credential = Zeroizing::new(String::with_capacity(password.len() + 6));
-        credential.push_str(&password);
-        credential.push_str(&seed.fresh_code(cancelled)?);
-        Some(credential)
-    } else {
-        None
+    let credential = match saved_sign_in {
+        Some(sign_in) => Some(sign_in.credential(status, cancelled)?),
+        None => {
+            notify(status, "Complete the NetworkManager VPN prompt…");
+            None
+        }
     };
-    notify(
-        status,
-        if credential.is_some() {
-            "Signing in with your password and a fresh code…"
-        } else {
-            "Complete the NetworkManager VPN prompt…"
-        },
-    );
-    let result = vpn_sign_in::activate(&profile.0.uuid, credential, cancelled);
-    if result.is_err() && background && retry_without_prompt && !cancelled() && !network_available()
-    {
-        return Ok(None);
-    }
-    if let Err(error) = result {
+    let supplied_credential = credential.is_some();
+    if let Err(error) = vpn_sign_in::activate(&profile.0.uuid, credential, cancelled) {
+        let rejected = error.is::<vpn_sign_in::CredentialsRejected>();
+        if !rejected
+            && background
+            && retry_without_prompt
+            && !cancelled()
+            && uplink_state() == UplinkState::Down
+        {
+            return Ok(None);
+        }
         let mut message = error.to_string();
-        if error.is::<vpn_sign_in::CredentialsRejected>() && used_saved_code {
+        if rejected && supplied_credential {
             status.lock().unwrap().rejected_saved_password = true;
             if !message.contains("Connect VPN again to enter a new password") {
                 message.push_str(
@@ -1231,36 +1603,32 @@ fn connect_vpn(
 enum WatchOutcome {
     Cancelled,
     Lost { after_sleep: bool },
-    Stalled,
 }
 
 fn watch_vpn(
-    settings: &Settings,
-    identity: &str,
-    destinations: &[SocketAddr],
+    vpn_settings: &DesktopSettings,
+    vpn_target: &DesktopTarget,
+    routes: &[IpNet],
     vpn: &VpnTunnel,
     status: &Mutex<State>,
-    receiver: &mpsc::Receiver<DesktopAction>,
+    receiver: &mpsc::Receiver<DesktopRequest>,
     intent: &VpnIntent,
 ) -> Result<WatchOutcome> {
     let mut desktop: Option<RemoteDesktop> = None;
     let mut wake_deadline = None;
-    let mut watch = StallWatch::new(Instant::now());
-    let mut next_probe = Instant::now() + STALL_PROBE_INTERVAL;
+    let mut next_uplink_check = Instant::now() + UPLINK_CHECK_INTERVAL;
+    let mut uplink_was_down = false;
     while !intent.cancelled() {
         if intent.sleeping.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
         if intent.woke.swap(false, Ordering::SeqCst) {
-            // Give the rebuilt path a fresh grace period before judging it.
-            watch = StallWatch::new(Instant::now());
+            // Give NetworkManager time to update the uplink state after wake.
+            next_uplink_check = Instant::now() + UPLINK_CHECK_INTERVAL;
+            uplink_was_down = false;
             wake_deadline = Some(Instant::now() + Duration::from_secs(30));
-            while let Ok(action) = receiver.try_recv() {
-                if matches!(action, DesktopAction::Close) {
-                    desktop = None;
-                }
-            }
+            while receiver.try_recv().is_ok() {}
             if desktop.as_ref().is_some_and(|client| !client.ready) {
                 desktop = None;
             }
@@ -1273,39 +1641,32 @@ fn watch_vpn(
                 );
             }
         }
-        if !vpn.active() {
+        let tunnel_active = vpn.active();
+        if tunnel_active {
+            ensure!(
+                !interface_owns_default(&vpn.interface)?,
+                "The VPN installed a default route and was closed."
+            );
+        }
+        // The Windows desktop can be offline while the VPN is healthy. Leave its
+        // TCP reachability to explicit RDP requests and watch the uplink independently.
+        let uplink_lost = if tunnel_active && Instant::now() >= next_uplink_check {
+            next_uplink_check = Instant::now() + UPLINK_CHECK_INTERVAL;
+            let down = uplink_state() == UplinkState::Down;
+            let lost = down && uplink_was_down;
+            uplink_was_down = down;
+            lost
+        } else {
+            false
+        };
+        if !tunnel_active || uplink_lost {
             set_desktop(status, "closed", "VPN connection lost.", true);
             return Ok(WatchOutcome::Lost {
                 after_sleep: wake_deadline.is_some_and(|deadline| Instant::now() < deadline),
             });
         }
-        ensure!(
-            !interface_owns_default(&vpn.interface)?,
-            "The VPN installed a default route and was closed."
-        );
-        if Instant::now() >= next_probe {
-            next_probe = Instant::now() + STALL_PROBE_INTERVAL;
-            let healthy = destinations
-                .iter()
-                .any(|target| probe_once(*target, &vpn.interface));
-            match watch.observe(healthy, network_available(), Instant::now()) {
-                StallAction::Healthy | StallAction::Wait => (),
-                StallAction::NetworkProblem => {
-                    set_desktop(status, "closed", "VPN connection lost.", true);
-                    return Ok(WatchOutcome::Lost {
-                        after_sleep: wake_deadline.is_some_and(|d| Instant::now() < d),
-                    });
-                }
-                StallAction::Stall => {
-                    set_desktop(
-                        status,
-                        "closed",
-                        "VPN stalled. Reconnecting with a fresh tunnel…",
-                        true,
-                    );
-                    return Ok(WatchOutcome::Stalled);
-                }
-            }
+        if intent.desktop_cancelled() && desktop.take().is_some() {
+            desktop_closed(status);
         }
         if let Some(client) = &mut desktop {
             if verify_path(client.target, &vpn.interface).is_err() {
@@ -1321,29 +1682,15 @@ fn watch_vpn(
                 client.update(status, exit.is_some());
                 if exit.is_some() || (client.certificate_denied && !client.ready) {
                     let target = client.target;
-                    if let Some(stage) = client.next_stage(settings)
+                    if let Some(stage) = client.next_stage()
                         && !intent.cancelled()
                         && !intent.sleeping.load(Ordering::SeqCst)
                         && !intent.woke.load(Ordering::SeqCst)
                     {
                         let options = client.options.clone();
-                        desktop = None;
-                        match open_desktop(
-                            settings,
-                            identity,
-                            target,
-                            &vpn.interface,
-                            stage,
-                            options,
-                        ) {
-                            Ok(client) => {
-                                notify(status, desktop_start_message(settings, stage));
-                                desktop = Some(client);
-                            }
-                            Err(error) => {
-                                set_desktop(status, "closed", error.to_string(), true);
-                            }
-                        }
+                        drop(desktop.take());
+                        let result = open_desktop(target, &vpn.interface, stage, options);
+                        desktop = complete_desktop_launch(result, status, intent);
                     } else {
                         let failed = !client.ready || exit.is_some_and(|status| !status.success());
                         let message = client.exit_message(exit);
@@ -1361,60 +1708,85 @@ fn watch_vpn(
             }
         }
         match receiver.recv_timeout(Duration::from_secs(1)) {
-            Ok(DesktopAction::Open(requested, fullscreen))
-                if desktop.is_none() && !intent.cancelled() =>
-            {
+            Ok(request) if desktop.is_none() && !intent.cancelled() => {
                 // Each manual click authorizes one immediate attempt, on this live tunnel only.
+                let DesktopRequest { requested, config } = request;
+                let ready = || {
+                    !intent.desktop_cancelled()
+                        && !intent.cancelled()
+                        && !intent.sleeping.load(Ordering::SeqCst)
+                        && !intent.woke.load(Ordering::SeqCst)
+                        && requested.elapsed() < Duration::from_secs(15)
+                };
                 let result = (|| {
+                    ensure!(
+                        ready(),
+                        "Connect RDP again when the Windows PC is available."
+                    );
                     ensure!(
                         vpn.active(),
                         "The VPN changed. Connect RDP again when ready."
                     );
-                    let target = probe_destinations(destinations.iter().copied(), &vpn.interface)?;
+                    let settings = config.settings(vpn_settings, intent);
+                    settings.validate_sign_in()?;
+                    let target = settings.target_on_tunnel(vpn_settings, vpn_target, routes)?;
+                    let endpoint = probe_destinations(
+                        target.destinations.into_iter().take_while(|_| ready()),
+                        &vpn.interface,
+                    )?;
                     ensure!(
-                        !intent.cancelled()
-                            && !intent.sleeping.load(Ordering::SeqCst)
-                            && !intent.woke.load(Ordering::SeqCst)
-                            && vpn.active()
-                            && requested.elapsed() < Duration::from_secs(15),
+                        ready() && vpn.active(),
                         "Connect RDP again when the Windows PC is available."
                     );
                     open_desktop(
-                        settings,
-                        identity,
-                        target,
+                        endpoint,
                         &vpn.interface,
                         DesktopStage::Connect,
-                        DesktopOptions::new(
-                            settings,
-                            intent,
-                            fullscreen.unwrap_or(settings.open_fullscreen),
-                        ),
+                        DesktopOptions::new(settings, target.identity, intent),
                     )
                 })();
-                match result {
-                    Ok(client) => {
-                        notify(status, desktop_start_message(settings, client.stage));
-                        desktop = Some(client);
-                    }
-                    Err(error) => set_desktop(status, "closed", error.to_string(), true),
-                }
+                desktop = complete_desktop_launch(result, status, intent);
             }
-            Ok(DesktopAction::Open(..)) => (),
-            Ok(DesktopAction::Close) => {
-                desktop = None;
-                set_desktop(
-                    status,
-                    "closed",
-                    "Remote Desktop closed. VPN stays connected.",
-                    false,
-                );
-            }
+            Ok(_) => (),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     Ok(WatchOutcome::Cancelled)
+}
+
+fn complete_desktop_launch(
+    result: Result<RemoteDesktop>,
+    status: &Mutex<State>,
+    intent: &VpnIntent,
+) -> Option<RemoteDesktop> {
+    if intent.desktop_cancelled() {
+        drop(result);
+        desktop_closed(status);
+        return None;
+    }
+    match result {
+        Ok(client) => {
+            notify(
+                status,
+                desktop_start_message(client.options.settings.auth, client.stage),
+            );
+            Some(client)
+        }
+        Err(error) => {
+            set_desktop(status, "closed", error.to_string(), true);
+            None
+        }
+    }
+}
+
+fn desktop_closed(status: &Mutex<State>) {
+    set_desktop(
+        status,
+        "closed",
+        "Remote Desktop closed. VPN stays connected.",
+        false,
+    );
 }
 
 fn set_desktop(
@@ -1432,8 +1804,8 @@ fn set_desktop(
     }
 }
 
-fn desktop_start_message(settings: &Settings, stage: DesktopStage) -> &'static str {
-    match (settings.auth, stage) {
+fn desktop_start_message(auth: RdpAuth, stage: DesktopStage) -> &'static str {
+    match (auth, stage) {
         (_, DesktopStage::ReviewCertificate) => "Review the Remote Desktop certificate…",
         (_, DesktopStage::SystemBrowser) => "Opening your browser for Microsoft sign-in…",
         (RdpAuth::Entra, _) => "Connecting to Windows. Waiting for Microsoft sign-in…",
@@ -1442,16 +1814,15 @@ fn desktop_start_message(settings: &Settings, stage: DesktopStage) -> &'static s
 }
 
 fn open_desktop(
-    settings: &Settings,
-    identity: &str,
     target: SocketAddr,
     tunnel: &str,
     stage: DesktopStage,
     options: DesktopOptions,
 ) -> Result<RemoteDesktop> {
+    let settings = &options.settings;
     ensure!(
-        !settings.rdp_user.is_empty(),
-        "Add a Remote Desktop username in Preferences"
+        !*options.cancel.lock().unwrap(),
+        "Remote Desktop sign-in cancelled"
     );
     verify_path(target, tunnel)?;
     let review_probe = stage == DesktopStage::ReviewCertificate;
@@ -1464,7 +1835,7 @@ fn open_desktop(
     };
     let private_entra = options.reuse_entra_session && stage != DesktopStage::SystemBrowser;
     let mut command = rdp_command(
-        identity,
+        &options.identity,
         target,
         settings.auth,
         &settings.rdp_user,
@@ -1476,7 +1847,7 @@ fn open_desktop(
     // The certificate probe shows its own brief window, so give it the same
     // geometry as the real session; otherwise a small default-sized window
     // flashes before authentication finishes.
-    if options.fullscreen {
+    if settings.open_fullscreen {
         command.arg("/f");
     } else {
         // Without an explicit size the SDL window opens at FreeRDP's
@@ -1526,16 +1897,20 @@ fn open_desktop(
             launch.env(name, value);
         }
     }
-    let mut child = launch
+    launch
         .stdin(if review_probe {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Could not launch FreeRDP")?;
+        .stderr(Stdio::piped());
+    let mut child = {
+        // Serialize the final cancellation check and spawn with CloseDesktop.
+        let cancelled = options.cancel.lock().unwrap();
+        ensure!(!*cancelled, "Remote Desktop sign-in cancelled");
+        launch.spawn().context("Could not launch FreeRDP")?
+    };
     let output = child.stdout.take().context("Could not monitor FreeRDP")?;
     let errors = child
         .stderr
@@ -1554,7 +1929,7 @@ fn open_desktop(
     if let Some(input) = child.stdin.take() {
         let worker_stopped = stopped.clone();
         let endpoint = crate::rdp_ui::CertificateEndpoint {
-            host: identity.to_owned(),
+            host: options.identity.clone(),
             address: target,
             tunnel: tunnel.to_owned(),
         };
@@ -1732,14 +2107,36 @@ fn is_logon(line: &str) -> bool {
         })
 }
 
-type SavedSignIn = (Option<(Zeroizing<String>, keyring::Seed)>, bool, bool);
+struct SavedSignIn {
+    password: Zeroizing<String>,
+    seed: Option<keyring::Seed>,
+}
 
-fn credential_with_saved_code(
+impl SavedSignIn {
+    fn credential(
+        self,
+        status: &Mutex<State>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Zeroizing<String>> {
+        let Some(seed) = self.seed else {
+            notify(status, "Signing in with your saved VPN password…");
+            return Ok(self.password);
+        };
+        notify(status, "Preparing a fresh VPN authenticator code…");
+        let mut credential = Zeroizing::new(String::with_capacity(self.password.len() + 6));
+        credential.push_str(&self.password);
+        credential.push_str(&seed.fresh_code(cancelled)?);
+        notify(status, "Signing in with your password and a fresh code…");
+        Ok(credential)
+    }
+}
+
+fn saved_sign_in(
     settings: &Settings,
     status: &Mutex<State>,
     cancelled: impl Fn() -> bool + Copy,
     interactive: bool,
-) -> Result<SavedSignIn> {
+) -> Result<(Option<SavedSignIn>, bool, bool)> {
     let profile = &settings.profile;
     let rejected_saved_password = status.lock().unwrap().rejected_saved_password;
     ensure_password_prompt_allowed(rejected_saved_password, interactive)?;
@@ -1757,10 +2154,7 @@ fn credential_with_saved_code(
             return Ok((None, false, true));
         }
     };
-    let Some(seed) = seed else {
-        return Ok((None, false, true));
-    };
-    let remembered = if rejected_saved_password {
+    let remembered = if rejected_saved_password || settings.vpn_user.trim().is_empty() {
         None
     } else {
         match keyring::remembered_password(profile, &settings.vpn_user) {
@@ -1779,6 +2173,7 @@ fn credential_with_saved_code(
                 && !remember_password_in_keyring(profile, &settings.vpn_user, &password);
             (password, failed, true)
         }
+        None if seed.is_none() => return Ok((None, false, true)),
         None => {
             notify(
                 status,
@@ -1796,7 +2191,7 @@ fn credential_with_saved_code(
         }
     };
     Ok((
-        Some((password, seed)),
+        Some(SavedSignIn { password, seed }),
         remember_failed,
         retry_without_prompt,
     ))

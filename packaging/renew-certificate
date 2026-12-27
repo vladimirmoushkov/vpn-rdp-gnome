@@ -53,8 +53,8 @@ def openssl(*args, data=None):
     ).stdout
 
 
-def names(pem):
-    return openssl("x509", "-noout", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
+def key_and_names(pem):
+    return openssl("x509", "-noout", "-pubkey", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
 
 
 def remember_renewal(saved, original, host, certificate, fingerprint):
@@ -63,13 +63,9 @@ def remember_renewal(saved, original, host, certificate, fingerprint):
     if not certificate or hashlib.sha256(certificate).hexdigest() != observed:
         return False
     renewal = ssl.DER_cert_to_PEM_cert(certificate).encode("ascii")
-    # Microsoft re-issues Entra device certificates with a fresh key roughly
-    # twice a day, so the key cannot anchor the approval. The subject (device
-    # identity) and issuer (tenant CA) stay stable across re-issues and are
-    # only ever produced by the tenant's certificate service, so they are the
-    # anchor instead. A certificate carrying any other name still falls
-    # through to the interactive review dialog.
-    if names(original) != names(renewal):
+    # The previously approved public key anchors this TLS probe. A new key
+    # requires interactive review, including when both names match.
+    if key_and_names(original) != key_and_names(renewal):
         return False
 
     with tempfile.TemporaryDirectory(prefix=".rdp-certificate-", dir=saved.parent) as temp:
@@ -87,9 +83,8 @@ def remember_renewal(saved, original, host, certificate, fingerprint):
             return False
         if b"TLS Web Server Authentication" not in usage:
             return False
-        # FreeRDP stores approvals with a plain fopen. Re-check the saved bytes right
-        # before the swap so a concurrent interactive approval wins instead of being
-        # overwritten by this probe's renewal.
+        # FreeRDP writes approvals independently. Re-check the saved bytes just
+        # before the swap to preserve approvals already visible to this process.
         if saved.read_bytes() != original:
             return False
         staged.replace(saved)

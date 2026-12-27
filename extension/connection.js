@@ -22,35 +22,61 @@ function primaryMonitorScale() {
     // Fractional scaling makes XWayland windows render at native pixels.
     // The service multiplies its windowed /size by this to look right.
     try {
-        if (typeof global === 'undefined' || !global.display) return 1;
+        if (typeof global === 'undefined' || !global.display) return undefined;
         return global.display.get_monitor_scale(global.display.get_primary_monitor());
     } catch {
-        return 1;
+        return undefined;
     }
 }
 
-export function configFrom(settings) {
+export function desktopConfigFrom(settings) {
     const {host, ip} = desktopAddress(settings);
     return {
         windowScale: primaryMonitorScale(),
-        profile: settings.get_string('profile'),
         host,
         desktopIp: ip || null,
-        vpnSubnet: settings.get_string('vpn-subnet'),
         port: settings.get_uint('port'),
-        vpnUser: settings.get_string('vpn-user').trim(),
         rdpUser: settings.get_string('rdp-user').trim(),
         auth: settings.get_string('auth'),
-        useKeyring: settings.get_boolean('use-keyring'),
         reuseEntraSession: settings.get_boolean('reuse-entra-session'),
-        recoverVpn: settings.get_boolean('recover-vpn'),
-        resumeVpn: settings.get_boolean('resume-vpn'),
         reviewCertificate: settings.get_boolean('review-certificate'),
         openFullscreen: settings.get_boolean('fullscreen'),
         multimon: settings.get_boolean('multimon'),
         clipboard: settings.get_boolean('clipboard'),
         securityKeys: settings.get_boolean('security-keys'),
     };
+}
+
+export function configFrom(settings) {
+    return {
+        ...desktopConfigFrom(settings),
+        profile: settings.get_string('profile'),
+        vpnSubnet: settings.get_string('vpn-subnet'),
+        vpnUser: settings.get_string('vpn-user').trim(),
+        useKeyring: settings.get_boolean('use-keyring'),
+        recoverVpn: settings.get_boolean('recover-vpn'),
+        resumeVpn: settings.get_boolean('resume-vpn'),
+    };
+}
+
+export function connectionIssue(method, config) {
+    if (method !== 'OpenDesktopWithSettings' && !config.profile.startsWith('/'))
+        return 'Choose an OpenVPN profile on the VPN tab.';
+    if (!config.host && !config.desktopIp)
+        return 'Save a desktop hostname or IP address on the General tab.';
+    if (method === 'Connect') return '';
+    if (config.auth === 'entra' && (!config.host || Gio.InetAddress.new_from_string(config.host)))
+        return 'Save the registered hostname for Microsoft Entra on the General tab.';
+    if (!config.rdpUser)
+        return 'Enter a Windows username or Entra email on the Remote Desktop tab.';
+    return '';
+}
+
+export function desktopLabel(config) {
+    const address = config.host || config.desktopIp;
+    if (!address) return '';
+    const host = address.includes(':') ? `[${address}]` : address;
+    return config.port === 3389 ? host : `${host}:${config.port}`;
 }
 
 export function bundledSettings(moduleUrl) {

@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.5.13-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.5.14-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.5.13
+  --source-ref refs/tags/v0.5.14
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.5.13-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.5.14-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.5.13-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.5.14-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.5.13.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.5.14.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -41,15 +41,17 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 ## Connect
 
 1. In **General**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
-2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. Enter your password in **VPN password** and select **Save** to store it in GNOME Keyring for that account (or leave it unsaved to be prompted at sign-in). For a work account, keep **Use saved credentials and password prompt** off so you enter the password and a current code from a separate authenticator in the NetworkManager prompt.
+2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. If you enter a code from a separate authenticator, leave **Use saved credentials** off and sign in through NetworkManager. For password-only sign-in, enter the VPN password and select **Save** to use it from GNOME Keyring.
 3. In **Remote Desktop**, choose **Classic Windows** or **Microsoft Entra**, then enter the port and username. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
 4. When the Windows PC is available, choose **Connect VPN + RDP** on **General** or in the top-bar menu. If the VPN is already up, choose **Connect RDP**. Use **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
 
-For a profile that permits local authenticator enrollment, save the TOTP seed in GNOME Keyring and enable **Use saved credentials and password prompt**. Enter a Base32 seed or use the `hex:` prefix and match the enrollment algorithm and period. Save the VPN password in the **VPN password** row or enter it in the sign-in prompt; **Remember this password in GNOME Keyring** in the prompt saves it persistently, while the password row only saves when you select **Save**. The app adds a fresh six-digit code from the saved seed and gives the combined credential to NetworkManager once. Saved passwords are stored per profile and VPN username in the default persistent keyring, so they remain available after sign-out and restart. Use **Remove** on the **Password in Keyring** row to clear a saved password and get a fresh password prompt on the next sign-in. The saved password and TOTP seed are both accessible to your signed-in account. If a saved password is rejected by the VPN server, the next interactive sign-in prompts for a new password instead of silently reusing the rejected one.
+Saving a password or TOTP seed turns on **Use saved credentials**. Passwords are saved per profile and VPN username. A TOTP seed belongs to the profile. Both are stored in the persistent keyring and accessible to your signed-in account. Use **Remove** next to each saved item to delete it. Turn off **Use saved credentials** to switch back to manual sign-in.
 
-To switch an existing work profile to a separate authenticator, verify that the separate device can generate usable codes. Turn off **Use saved credentials and password prompt**, then use **Remove** on the TOTP seed and Password in Keyring rows to clear both entries for the selected profile and account.
+If your profile permits local authenticator enrollment, enter a Base32 seed or use the `hex:` prefix. Match the algorithm and period to your enrollment before saving the seed. The app adds a fresh six-digit code to the saved password. With only a seed saved, it asks for your password and offers to remember it. If the VPN rejects saved credentials, choose **Connect VPN** to sign in again.
 
 **General → VPN routing → VPN subnet** is blank by default. The VPN then routes only to the desktop IP using an IPv4 `/32` or IPv6 `/128` route. To reach a network through the tunnel, enter its subnet, such as `10.20.0.0/16` or `10.20.0.0/255.255.0.0`, apply it and reconnect the VPN. The app adds an individual route for any desktop IP outside that subnet.
+
+**Connect RDP** applies your current desktop settings over the active VPN. If you change the desktop address to one outside the active VPN routes, reconnect the VPN to update those routes.
 
 The original profile is staged privately and imported through NetworkManager. NetworkManager maintains a separate route for the OpenVPN transport endpoint. The app ignores VPN-pushed routes and DNS, checks IPv4 and IPv6 default routes, and verifies TCP reachability through the tunnel before launching FreeRDP. Closing RDP leaves the VPN connected. Disconnecting the VPN or losing its route closes the FreeRDP client launched by the app.
 
@@ -57,13 +59,13 @@ The original profile is staged privately and imported through NetworkManager. Ne
 
 **Restore VPN after sleep** reconnects a VPN that was active before sleep once the uplink is available. If a new VPN sign-in needs credentials, complete the VPN prompt. The app keeps the existing RDP session when the same tunnel and route survive wake. It waits for **Connect RDP** after a tunnel replacement or a Windows session disconnect, since a fresh sign-in could interrupt someone using the Windows PC.
 
-An existing RDP connection stays open as long as the same live tunnel still carries its traffic. If Windows ends that connection or the tunnel is replaced, the app waits for **Connect RDP** again. A new RDP sign-in can interrupt someone using the Windows PC. FreeRDP automatic redial and the older automatic-open setting are disabled so a later sign-in on Windows cannot trigger an unattended takeover.
+An existing RDP connection stays open as long as the same live tunnel still carries its traffic. An unavailable Windows desktop leaves the VPN connected. VPN recovery follows NetworkManager's connection state, so silent transport failures depend on OpenVPN detecting the lost peer. If Windows ends the RDP connection or the tunnel is replaced, the app waits for **Connect RDP** again. A new RDP sign-in can interrupt someone using the Windows PC. FreeRDP automatic redial and the older automatic-open setting are disabled so a later sign-in on Windows cannot trigger an unattended takeover.
 
 FreeRDP validates the configured hostname and reuses certificates saved for that host and port. With **Review unknown or changed certificates** enabled, the GNOME dialog for Entra connections offers **Trust and Remember** after you verify the SHA-256 fingerprint with your administrator. Windows issues short-lived Entra device certificates. The app can reuse an approval when the renewed certificate still uses the approved public key and matches the saved device identity and hostname. It re-checks the hostname, validity period, and server-auth usage over the VPN tunnel before storing the renewal, so a stale or repurposed certificate never replaces the approval. A different key requires review. Classic Windows connections use FreeRDP's certificate dialog. The shield shows when Microsoft sign-in is pending and displays the open status once FreeRDP initializes the desktop window. Browser mode uses your existing browser profile and supplies your configured account as a sign-in hint. Microsoft Entra controls whether a fresh confirmation or MFA prompt is required.
 
 For Entra connections, turn on **Reuse Microsoft sign-in** under **Remote Desktop**. The app asks Microsoft silently first, using its HTTPS callback for embedded desktop browsers. If Microsoft accepts the saved session, the next window you see is the Windows desktop. If Microsoft asks you to sign in, approve access, or complete MFA, the private sign-in window appears. **Open in Browser** starts sign-in in your normal browser if your organization requires it. The private WebKitGTK 6.0 session survives a restart of the VPN and Remote Desktop service and keeps its profile under `$XDG_DATA_HOME/vpn-rdp-gnome/entra` (usually `~/.local/share/vpn-rdp-gnome/entra`). Your normal browser has its own sign-in session.
 
-The first desktop connection opens full screen. FreeRDP uses the last display mode on later connections and requests that display size during sign-in. With the top-bar extension enabled, both full-screen and windowed mode offer a minimize button and a full-screen toggle. Full screen moves the desktop to its own GNOME workspace. Exiting full screen restores the window and its previous workspace. Drag the full-screen controls by the grip to dock the strip flush to the top, left, or right edge. **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+N** minimizes the window. SDL3 follows GNOME's natural scrolling preference.
+The first desktop connection opens full screen. FreeRDP uses the last display mode on later connections and requests that display size during sign-in. Windowed mode uses GNOME's title bar. With the top-bar extension enabled, full screen moves the desktop to its own GNOME workspace and adds controls to minimize the window or exit full screen. Exiting full screen restores the window and its previous workspace. Drag the full-screen controls by the grip to dock the strip flush to the top, left, or right edge. **Ctrl+Shift+F** toggles full screen and **Ctrl+Shift+N** minimizes the window. SDL3 follows GNOME's natural scrolling preference.
 
 With the RDP window focused, **Left Alt+Shift** switches input languages if the shortcut is enabled in Windows, and **Alt+F4** goes to Windows. Typing follows the selected Windows keyboard layout. The launcher disables FreeRDP's built-in Right Shift shortcuts by default. An explicit, nonempty `SDL_KeyModMask` in your FreeRDP preferences still applies.
 

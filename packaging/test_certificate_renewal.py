@@ -47,13 +47,10 @@ class CertificateRenewalTest(unittest.TestCase):
         self.assertEqual(self.saved.read_bytes(), renewal)
         self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
 
-    def test_accepts_a_reissue_with_a_different_key_for_the_same_name(self):
-        # Entra device certificates rotate their key roughly twice a day while
-        # the subject and issuer stay stable; those re-issues must renew quietly.
+    def test_requires_review_for_a_different_key_even_when_names_match(self):
         different_key = issue_certificate(self.directory, HOST, 2, key_name='another.key')
-        self.assertNotEqual(different_key, self.original)
-        self.assertTrue(self.renew(different_key))
-        self.assertEqual(self.saved.read_bytes(), different_key)
+        self.assertFalse(self.renew(different_key))
+        self.assertEqual(self.saved.read_bytes(), self.original)
 
     def test_keeps_the_approved_certificate_if_the_observed_fingerprint_changes(self):
         renewal = issue_certificate(self.directory, HOST, 3)

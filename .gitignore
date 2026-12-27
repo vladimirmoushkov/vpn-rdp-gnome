@@ -6,6 +6,7 @@
 /debian/files
 /debian/*.substvars
 /freerdp-3.33.1.tar.gz
+__pycache__/
 *.ovpn
 *.rdp
 *.pem

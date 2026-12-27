@@ -5,7 +5,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {configFrom, request} from './connection.js';
+import {configFrom, connectionIssue, desktopConfigFrom, desktopLabel, request} from './connection.js';
 import {WindowEffects} from './window-effects.js';
 
 export default class VpnRdpGnome extends Extension {
@@ -22,14 +22,14 @@ export default class VpnRdpGnome extends Extension {
         this._status.label.set_width(305);
         menu.addMenuItem(this._status);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this._connect = menu.addAction('Connect VPN', () => this._connectVpn('Connect'));
+        this._connect = menu.addAction('Connect VPN', () => this._startConnection('Connect'));
         this._disconnect = menu.addAction('Disconnect VPN', () => this._call('Disconnect'));
         this._open = menu.addAction('Connect RDP', () => {
-            if (this._vpn === 'connected')
-                this._call('OpenDesktopInMode', new GLib.Variant('(b)', [this._settings.get_boolean('fullscreen')]));
-            else
-                this._connectVpn('ConnectAndOpenDesktop');
+            this._startConnection(this._vpn === 'connected' ? 'OpenDesktopWithSettings' : 'ConnectAndOpenDesktop');
         });
+        this._open.label.clutter_text.set_line_wrap(true);
+        this._open.label.set_width(305);
+        this._settings.connectObject('changed', () => this._updateOpenLabel(), this._indicator);
         this._close = menu.addAction('Close Remote Desktop', () => this._call('CloseDesktop'));
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         menu.addAction('Preferences', () => this.openPreferences(), 'emblem-system-symbolic');
@@ -53,9 +53,18 @@ export default class VpnRdpGnome extends Extension {
         }
     }
 
-    _connectVpn(method) {
-        const config = configFrom(this._settings);
-        if (!config.profile || (!config.host && !config.desktopIp)) {
+    _updateOpenLabel() {
+        const target = desktopLabel(desktopConfigFrom(this._settings));
+        const action = this._vpn === 'connected' ? 'Connect RDP' : 'Connect VPN + RDP';
+        const label = target ? `${action} · ${target}` : action;
+        if (this._open.label.text !== label) this._open.label.text = label;
+    }
+
+    _startConnection(method) {
+        const config = method === 'OpenDesktopWithSettings' ? desktopConfigFrom(this._settings) : configFrom(this._settings);
+        const issue = connectionIssue(method, config);
+        if (issue) {
+            Main.notify('VPN Remote Desktop', issue);
             this.openPreferences();
             return;
         }
@@ -92,6 +101,7 @@ export default class VpnRdpGnome extends Extension {
     // stays steady between steps instead of jumping on every refresh.
     _show(vpn, rdp, message) {
         this._vpn = vpn;
+        this._updateOpenLabel();
         const connected = vpn === 'connected';
         const busy = vpn === 'connecting' || vpn === 'disconnecting' || vpn === 'recovering';
         const desktop = rdp === 'open' || rdp === 'signed-in';
@@ -99,11 +109,10 @@ export default class VpnRdpGnome extends Extension {
         const updates = [
             [this._icon, 'icon_name', connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic'],
             [this._status.label, 'text', message || 'VPN disconnected'],
-            [this._connect, 'visible', !connected && !busy],
+            [this._connect, 'visible', vpn === 'off'],
             [this._disconnect, 'visible', connected || vpn === 'connecting' || vpn === 'recovering'],
             [this._disconnect.label, 'text', connected ? 'Disconnect VPN' : vpn === 'recovering' ? 'Cancel VPN recovery' : 'Cancel VPN sign-in'],
-            [this._open, 'visible', !busy && !desktop && !opening],
-            [this._open.label, 'text', connected ? 'Connect RDP' : 'Connect VPN + RDP'],
+            [this._open, 'visible', (connected || vpn === 'off') && !desktop && !opening],
             [this._close, 'visible', connected && (desktop || opening)],
             [this._close.label, 'text', opening ? 'Cancel RDP sign-in' : 'Close Remote Desktop'],
         ];

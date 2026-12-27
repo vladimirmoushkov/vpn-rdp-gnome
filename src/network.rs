@@ -205,13 +205,6 @@ pub fn verify_path(target: SocketAddr, tunnel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Data-plane health check for the stalled-VPN watchdog: a TCP connection
-/// from the tunnel interface to one destination. A missing route or a dead
-/// tunnel both surface as a failed connection.
-pub fn probe_once(target: SocketAddr, tunnel: &str) -> bool {
-    probe(target, tunnel).is_ok()
-}
-
 fn probe(target: SocketAddr, tunnel: &str) -> std::io::Result<()> {
     let socket = Socket::new(
         Domain::for_address(target),
