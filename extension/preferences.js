@@ -2,7 +2,9 @@ import Adw from 'gi://Adw?version=1';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
-import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, desktopLabel, request} from './connection.js';
+import Pango from 'gi://Pango';
+import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, request,
+    sessionView, shellName, showDesktop, watchSession} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -210,72 +212,141 @@ function vpnRoutingGroup(page, settings, window, binary, onPending) {
     });
 }
 
-function connectionGroup(page, settings, window) {
-    const actions = new Adw.PreferencesGroup({title: 'Connection'});
-    const vpnRow = new Adw.ActionRow({title: 'VPN'});
-    const rdpRow = new Adw.ActionRow({title: 'Remote Desktop', use_markup: false});
-    const status = new Adw.ActionRow({title: 'Connection status', subtitle: 'VPN disconnected'});
+function connectionGroup(page, vpnPage, desktopPage, settings, window) {
     const cancel = new Gio.Cancellable();
-    let vpn = '';
-    let rdp = '';
-    let refreshing = false;
+    let state = {message: 'Checking connection…'};
     let addressPending = false;
     let subnetPending = false;
+    let shellAvailable = false;
+    let primaryAction;
+    const hero = new Adw.PreferencesGroup();
+    const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+        margin_top: 12, margin_bottom: 8});
+    const icon = new Gtk.Image({icon_name: 'computer-symbolic', pixel_size: 64, css_classes: ['accent']});
+    const title = new Gtk.Label({css_classes: ['title-1'], wrap: true, justify: Gtk.Justification.CENTER,
+        wrap_mode: Pango.WrapMode.WORD_CHAR});
+    const detail = new Gtk.Label({css_classes: ['dim-label'], wrap: true, justify: Gtk.Justification.CENTER,
+        wrap_mode: Pango.WrapMode.WORD_CHAR});
+    const primary = button('Connect VPN + RDP', () => primaryAction?.());
+    primary.halign = Gtk.Align.CENTER;
+    primary.margin_top = 12;
+    primary.add_css_class('pill');
+    primary.add_css_class('suggested-action');
+    for (const widget of [icon, title, detail, primary]) box.append(widget);
+    hero.add(box);
+    page.add(hero);
+
+    const actions = new Adw.PreferencesGroup();
+    const vpnRow = new Adw.ActionRow({title: 'Split-tunnel VPN'});
+    vpnRow.add_prefix(new Gtk.Image({icon_name: 'network-vpn-symbolic'}));
+    const rdpRow = new Adw.ActionRow({title: 'Remote Desktop', use_markup: false});
+    rdpRow.add_prefix(new Gtk.Image({icon_name: 'video-display-symbolic'}));
     const vpnButton = button('Connect VPN', () => {
-        run(vpnBusy() || vpn === 'connected' ? 'Disconnect' : 'Connect');
+        if (state.vpn === 'off') run('Connect');
+        else disconnect();
     });
-    const rdpButton = button('Connect VPN + RDP', () => {
-        if (vpn !== 'connected')
-            run('ConnectAndOpenDesktop');
-        else if (rdpOpen() || rdp === 'opening')
-            run('CloseDesktop');
-        else
-            run('OpenDesktopWithSettings');
-    });
-    const vpnBusy = () => vpn === 'connecting' || vpn === 'recovering';
-    const rdpOpen = () => rdp === 'open' || rdp === 'signed-in';
+    const closeButton = button('Disconnect RDP', () => run('CloseDesktop'));
     vpnRow.add_suffix(vpnButton);
-    rdpRow.add_suffix(rdpButton);
+    rdpRow.add_suffix(closeButton);
     actions.add(vpnRow);
     actions.add(rdpRow);
-    actions.add(status);
     page.add(actions);
+    const feedback = new Adw.PreferencesGroup();
+    const message = new Gtk.Label({wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, xalign: 0, selectable: true});
+    feedback.add(message);
+    page.add(feedback);
 
-    toggle(actions, settings, 'start-with-session', 'Start VPN with the GNOME session',
+    const preferences = new Adw.PreferencesGroup({title: 'Startup and recovery'});
+    vpnPage.add(preferences);
+    toggle(preferences, settings, 'start-with-session', 'Start VPN with the GNOME session',
         'Starts VPN sign-in when you log in to GNOME.');
-    const resume = toggle(actions, settings, 'resume-vpn', 'Restore VPN after sleep',
-        'Restores a VPN that was connected before sleep. An existing RDP session stays open if its tunnel survives.');
+    const resume = toggle(preferences, settings, 'resume-vpn', 'Restore VPN after sleep',
+        'Keeps an existing desktop open if the tunnel survives.');
     resume.connect('notify::active', () => run('SetResume', new GLib.Variant('(b)', [resume.active])));
-    const recovery = toggle(actions, settings, 'recover-vpn', 'Recover VPN after a network interruption',
+    const recovery = toggle(preferences, settings, 'recover-vpn', 'Recover VPN after a network interruption',
         'Opens the VPN sign-in prompt when the network returns.');
     recovery.connect('notify::active', () => run('SetRecovery', new GLib.Variant('(b)', [recovery.active])));
 
     function launchIssue(method, config) {
-        if (addressPending) return 'Save or revert the desktop address below.';
-        if (subnetPending && method !== 'OpenDesktopWithSettings') return 'Apply or revert the VPN subnet below.';
+        if (addressPending) return 'Save or revert the address on the Remote Desktop tab.';
+        if (subnetPending && method !== 'OpenDesktopWithSettings') return 'Apply or revert the subnet on the VPN tab.';
         return connectionIssue(method, config);
     }
 
     function updateActions() {
         const config = configFrom(settings);
-        const connected = vpn === 'connected';
-        const closing = connected && (rdpOpen() || rdp === 'opening');
-        const vpnIssue = vpn === 'off' ? launchIssue('Connect', config) : '';
-        const rdpIssue = launchIssue(connected ? 'OpenDesktopWithSettings' : 'ConnectAndOpenDesktop', config);
-        vpnButton.label = connected ? 'Disconnect VPN' : vpnBusy() ? 'Cancel VPN' : 'Connect VPN';
-        vpnButton.sensitive = connected || vpnBusy() || (vpn === 'off' && !vpnIssue);
-        vpnRow.subtitle = vpnIssue;
-        rdpButton.label = connected ?
-            (rdpOpen() ? 'Disconnect RDP' : rdp === 'opening' ? 'Cancel RDP sign-in' : 'Connect RDP') :
-            'Connect VPN + RDP';
-        rdpButton.sensitive = closing || ((connected || vpn === 'off') && !rdpIssue);
-        const showTarget = !closing && (connected || vpn === 'off') && !vpnIssue;
-        rdpRow.subtitle = showTarget ? rdpIssue || desktopLabel(config) : '';
+        const view = sessionView(state, config);
+        const {connected, active, opening, busy, canLaunch, method, target, saved} = view;
+        const issue = canLaunch ? launchIssue(method, config) : '';
+        const pending = addressPending || (subnetPending && !connected);
+        title.label = target || 'VPN Remote Desktop';
+        const auth = config.auth === 'entra' ? 'Microsoft Entra' : 'Classic Windows';
+        const display = config.multimon ? 'Multiple monitors' : config.openFullscreen ? 'Full screen' : 'Windowed';
+        detail.label = active || opening ?
+            (saved && target !== saved ? 'Next connection · ' + saved : 'Remote Desktop') :
+            target ? `${auth} · ${display}` : 'Connect to your Windows desktop over a private VPN.';
+        vpnRow.subtitle = view.vpnText;
+        rdpRow.subtitle = view.rdpText;
+        vpnButton.visible = connected || (state.vpn === 'off' && !launchIssue('Connect', config));
+        vpnButton.label = connected ? 'Disconnect VPN' : 'Connect VPN';
+        closeButton.visible = connected && active;
+        let label = view.connectLabel;
+        let action = () => run(method);
+        let hint = '';
+        if (busy) {
+            label = view.disconnectLabel;
+            action = () => run('Disconnect');
+        } else if (connected && opening) {
+            label = view.closeLabel;
+            action = () => run('CloseDesktop');
+        } else if (connected && active) {
+            label = 'Show desktop';
+            action = shellAvailable ? () => run('ShowDesktop') : null;
+            if (!shellAvailable) hint = 'Enable the GNOME extension to show the desktop from here.';
+        } else if (!canLaunch) {
+            label = state.vpn === 'disconnecting' ? 'Disconnecting…' : 'Check connection';
+            action = state.error ? () => refresh() : null;
+        } else if (issue) {
+            if (pending) {
+                action = null;
+            } else {
+                const needsVpn = !connected && !config.profile.startsWith('/');
+                label = needsVpn ? 'Set up VPN' : 'Set up Remote Desktop';
+                action = () => window.set_visible_page(needsVpn ? vpnPage : desktopPage);
+            }
+        }
+        primary.label = label;
+        primaryAction = action;
+        primary.sensitive = Boolean(action);
+        message.label = state.error ? [view.detail, issue].filter(Boolean).join('\n') :
+            issue || hint || view.detail;
+        message.visible = Boolean(message.label);
+        if (state.error) message.add_css_class('error');
+        else message.remove_css_class('error');
+    }
+
+    function disconnect() {
+        const {active, opening} = sessionView(state, configFrom(settings));
+        if (!active && !opening) {
+            run('Disconnect');
+            return;
+        }
+        const dialog = new Adw.AlertDialog({heading: 'Disconnect VPN?',
+            body: opening ? 'This will cancel Remote Desktop sign-in.' : 'This will also close your Remote Desktop connection.',
+            default_response: 'cancel', close_response: 'cancel'});
+        dialog.add_response('cancel', 'Cancel');
+        dialog.add_response('disconnect', 'Disconnect VPN');
+        dialog.set_response_appearance('disconnect', Adw.ResponseAppearance.DESTRUCTIVE);
+        dialog.connect('response', (_, response) => {
+            if (response === 'disconnect' && state.vpn === 'connected') run('Disconnect');
+        });
+        dialog.present(window);
     }
 
     async function run(method, params) {
         try {
-            if (method === 'Connect' || method === 'ConnectAndOpenDesktop' || method === 'OpenDesktopWithSettings') {
+            if (method === 'ShowDesktop') return await showDesktop(cancel);
+            if (['Connect', 'ConnectAndOpenDesktop', 'OpenDesktopWithSettings'].includes(method)) {
                 params = method === 'OpenDesktopWithSettings' ? desktopConfigFrom(settings) : configFrom(settings);
                 const issue = launchIssue(method, params);
                 if (issue) throw new Error(issue);
@@ -287,37 +358,20 @@ function connectionGroup(page, settings, window) {
         }
     }
 
-    async function refresh() {
-        if (refreshing || cancel.is_cancelled()) return;
-        refreshing = true;
-        try {
-            const [newVpn, newRdp, message] = await request('GetStatus', cancel);
-            if (cancel.is_cancelled()) return;
-            vpn = newVpn;
-            rdp = newRdp;
-            status.subtitle = message || 'VPN disconnected';
-        } catch (error) {
-            if (cancel.is_cancelled()) return;
-            console.error('VPN Remote Desktop status refresh failed:', error.message);
-            vpn = rdp = '';
-            status.subtitle = 'VPN service unavailable';
-        } finally {
-            refreshing = false;
-        }
+    const changed = settings.connect('changed', updateActions);
+    const watch = Gio.bus_watch_name(Gio.BusType.SESSION, shellName, Gio.BusNameWatcherFlags.NONE,
+        () => { shellAvailable = true; updateActions(); },
+        () => { shellAvailable = false; updateActions(); });
+    const refresh = watchSession(cancel, next => {
+        state = next;
         updateActions();
-    }
-
-    settings.connect('changed', updateActions);
-    updateActions();
-    refresh();
-    const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
-        refresh();
-        return GLib.SOURCE_CONTINUE;
     });
+    updateActions();
     window.connect('close-request', () => {
         if (!cancel.is_cancelled()) {
             cancel.cancel();
-            GLib.source_remove(timer);
+            Gio.bus_unwatch_name(watch);
+            settings.disconnect(changed);
         }
         return false;
     });
@@ -400,6 +454,7 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
         saved = false;
         status.remove_css_class('error');
         updateButtons();
+        if (!group.visible) return;
         const args = identity();
         if (!args) {
             status.subtitle = password ? 'Choose a profile and enter the VPN username.' : 'Choose a profile first.';
@@ -434,7 +489,6 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
             await runHelper([binary, 'keyring', action, ...args], value);
             if (version !== revision) return;
             saved = store;
-            if (store) settings.set_boolean('use-keyring', true);
             showStatus();
         } catch (error) {
             if (version !== revision) return;
@@ -454,6 +508,7 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
         row.set_text('');
         refresh();
     }
+    group.connect('notify::visible', onIdentityChanged);
     row.connect('changed', updateButtons);
     const signals = [settings.connect('changed::profile', onIdentityChanged)];
     if (password) signals.push(settings.connect('changed::vpn-user', onIdentityChanged));
@@ -467,15 +522,12 @@ function credential(group, settings, window, binary, {kind, algorithm, period}) 
 }
 
 export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gnome') {
-    const general = new Adw.PreferencesPage({title: 'General', icon_name: 'preferences-system-symbolic'});
-    window.add(general);
-    const actions = connectionGroup(general, settings, window);
-    desktopAddressGroup(general, settings, actions.addressChanged);
-    vpnRoutingGroup(general, settings, window, binary, actions.subnetChanged);
-
+    const home = new Adw.PreferencesPage({title: 'Home', icon_name: 'go-home-symbolic'});
+    window.add(home);
+    const desktop = new Adw.PreferencesPage({title: 'Remote Desktop', icon_name: 'video-display-symbolic'});
     const vpn = new Adw.PreferencesPage({title: 'VPN', icon_name: 'network-vpn-symbolic'});
     const connection = new Adw.PreferencesGroup({title: 'OpenVPN profile'});
-    const keyring = new Adw.PreferencesGroup({title: 'VPN sign-in'});
+    const keyring = new Adw.PreferencesGroup({title: 'Saved password'});
     vpn.add(connection);
     vpn.add(keyring);
     window.add(vpn);
@@ -498,13 +550,44 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     }));
     entry(connection, settings, 'vpn-user', 'VPN username');
 
-    toggle(keyring, settings, 'use-keyring', 'Use saved credentials',
-        'Saving a password or seed turns this on. Turn it off to enter a password and a code from a separate authenticator in NetworkManager.');
-    credential(keyring, settings, window, binary, {kind: 'saved-password'});
-
-    const authenticator = new Adw.PreferencesGroup({title: 'Authenticator (optional)',
+    const methods = ['Ask every time', 'Saved password', 'Password + TOTP'];
+    const signIn = choice(connection, 'VPN sign-in', methods, 0);
+    const authenticator = new Adw.PreferencesGroup({title: 'Authenticator',
         description: 'Save a TOTP seed to add a six-digit code at sign-in. If the password is missing, you’ll be prompted for it.'});
     vpn.add(authenticator);
+    // Retain automatic seed detection until an upgraded user chooses an explicit method.
+    let syncing = false;
+    function syncMethod() {
+        syncing = true;
+        const useKeyring = settings.get_boolean('use-keyring');
+        const mode = settings.get_string('totp-mode');
+        const auto = useKeyring && mode === 'auto';
+        if (auto && signIn.model.get_n_items() === 3) signIn.model.append('Saved credentials (automatic)');
+        signIn.selected = !useKeyring ? 0 : auto ? 3 : mode === 'required' ? 2 : 1;
+        if (!auto && signIn.model.get_n_items() > 3) signIn.model.remove(3);
+        keyring.visible = useKeyring;
+        authenticator.visible = useKeyring && mode !== 'off';
+        signIn.subtitle = [
+            'Use NetworkManager for your password and any code from a separate authenticator.',
+            'Use the password in GNOME Keyring without adding a code.',
+            'Add a code from a saved authenticator seed.',
+            'Use a saved code when available, as in previous versions.',
+        ][signIn.selected];
+        syncing = false;
+    }
+    signIn.connect('notify::selected', () => {
+        if (syncing) return;
+        const selected = signIn.selected;
+        const edit = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
+        edit.delay();
+        edit.set_boolean('use-keyring', selected !== 0);
+        edit.set_string('totp-mode', ['auto', 'off', 'required', 'auto'][selected]);
+        edit.apply();
+    });
+    settings.connect('changed::use-keyring', syncMethod);
+    settings.connect('changed::totp-mode', syncMethod);
+    syncMethod();
+    credential(keyring, settings, window, binary, {kind: 'saved-password'});
     const options = new Adw.ExpanderRow({title: 'Authenticator settings',
         subtitle: 'Choose the algorithm and period before saving a seed.'});
     const algorithm = new Adw.ComboRow({title: 'Algorithm', model: Gtk.StringList.new(['SHA-1', 'SHA-256', 'SHA-512'])});
@@ -515,23 +598,29 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     authenticator.add(options);
     credential(authenticator, settings, window, binary, {kind: 'totp-seed', algorithm, period});
 
-    const desktop = new Adw.PreferencesPage({title: 'Remote Desktop', icon_name: 'video-display-symbolic'});
     window.add(desktop);
+    const actions = connectionGroup(home, vpn, desktop, settings, window);
+    vpnRoutingGroup(vpn, settings, window, binary, actions.subnetChanged);
+    desktopAddressGroup(desktop, settings, actions.addressChanged);
     const target = new Adw.PreferencesGroup({title: 'Windows desktop'});
     desktop.add(target);
     const port = new Adw.SpinRow({title: 'RDP port', adjustment: new Gtk.Adjustment({
         lower: 1, upper: 65535, step_increment: 1, page_increment: 100, value: settings.get_uint('port')})});
     port.connect('notify::value', () => settings.set_uint('port', Math.round(port.value)));
     settings.connect('changed::port', () => port.value = settings.get_uint('port'));
-    target.add(port);
     const auth = choice(target, 'Sign-in method', ['Classic Windows', 'Microsoft Entra'], settings.get_string('auth') === 'entra' ? 1 : 0);
     auth.connect('notify::selected', () => settings.set_string('auth', auth.selected === 1 ? 'entra' : 'classic'));
     settings.connect('changed::auth', () => auth.selected = settings.get_string('auth') === 'entra' ? 1 : 0);
-    entry(target, settings, 'rdp-user', 'Windows username or Entra email');
+    const user = entry(target, settings, 'rdp-user', 'Windows username');
+    target.add(port);
     const reuse = toggle(target, settings, 'reuse-entra-session', 'Reuse Microsoft sign-in',
         'Use the app’s private sign-in window. Microsoft controls how long its session can be reused.');
-    reuse.visible = auth.selected === 1;
-    auth.connect('notify::selected', () => reuse.visible = auth.selected === 1);
+    function updateIdentity() {
+        reuse.visible = auth.selected === 1;
+        user.title = reuse.visible ? 'Microsoft Entra email' : 'Windows username';
+    }
+    auth.connect('notify::selected', updateIdentity);
+    updateIdentity();
     reuse.connect('notify::active', () => {
         request('SetEntraSessionReuse', null, new GLib.Variant('(b)', [reuse.active]))
             .catch(error => window.add_toast(new Adw.Toast({title: error.message})));

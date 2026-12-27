@@ -33,11 +33,36 @@ struct Settings {
     vpn_user: String,
     use_keyring: bool,
     #[serde(default)]
+    totp_mode: TotpMode,
+    #[serde(default)]
     recover_vpn: bool,
     #[serde(default = "enabled_by_default")]
     resume_vpn: bool,
     #[serde(flatten)]
     desktop: DesktopSettings,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum TotpMode {
+    #[default]
+    Auto, // Older clients use a saved seed whenever one exists.
+    Off,
+    Required,
+}
+
+impl TotpMode {
+    fn seed<T>(self, lookup: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+        if self == Self::Off {
+            return Ok(None);
+        }
+        let seed = lookup()?;
+        ensure!(
+            self != Self::Required || seed.is_some(),
+            "Save an authenticator seed on the VPN tab or choose a different sign-in method."
+        );
+        Ok(seed)
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -83,6 +108,24 @@ impl Settings {
 }
 
 impl DesktopSettings {
+    fn display_target(&self) -> String {
+        let host = if self.host.is_empty() {
+            self.desktop_ip.map(|ip| ip.to_string()).unwrap_or_default()
+        } else {
+            self.host.clone()
+        };
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        if self.port == 3389 {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         validate_target(&self.host, self.desktop_ip, self.port)
     }
@@ -95,7 +138,7 @@ impl DesktopSettings {
         if matches!(self.auth, RdpAuth::Entra) {
             ensure!(
                 !self.host.is_empty() && self.host.parse::<IpAddr>().is_err(),
-                "Microsoft Entra requires the registered desktop hostname on the General tab."
+                "Microsoft Entra requires the registered desktop hostname on the Remote Desktop tab."
             );
         }
         Ok(())
@@ -165,7 +208,7 @@ struct DesktopTarget {
 fn validate_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<()> {
     ensure!(
         port != 0 && (host.is_empty() || valid_host(host)) && (!host.is_empty() || ip.is_some()),
-        "Enter a valid desktop hostname or IP address on the General tab"
+        "Enter a valid desktop hostname or IP address on the Remote Desktop tab"
     );
     Ok(())
 }
@@ -174,7 +217,7 @@ fn desktop_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<DesktopTa
     let addresses = match ip {
         Some(ip) => vec![SocketAddr::new(ip, port)],
         None => (host, port).to_socket_addrs().with_context(||
-            "The desktop hostname could not be resolved before connecting. Enter its VPN IP on the General tab.")?
+            "The desktop hostname could not be resolved before connecting. Enter its VPN IP on the Remote Desktop tab.")?
             .collect::<Vec<_>>(),
     };
     let addresses = addresses
@@ -190,13 +233,13 @@ fn desktop_target(host: &str, ip: Option<IpAddr>, port: u16) -> Result<DesktopTa
     let identity = if host.is_empty() {
         addresses
             .first()
-            .context("Enter a unicast desktop IP address on the General tab")?
+            .context("Enter a unicast desktop IP address on the Remote Desktop tab")?
             .ip()
             .to_string()
     } else {
         ensure!(
             !addresses.is_empty(),
-            "Enter a unicast desktop IP address on the General tab"
+            "Enter a unicast desktop IP address on the Remote Desktop tab"
         );
         host.to_owned()
     };
@@ -332,6 +375,43 @@ mod target_tests {
 
     fn vpn_settings() -> Settings {
         serde_json::from_value(vpn_config()).unwrap()
+    }
+
+    #[test]
+    fn session_info_tracks_the_requested_target_and_clears_it_on_close() {
+        let (manager, _requests, _) = connected_manager();
+        manager.status.lock().unwrap().connected_at =
+            Some(Instant::now() - Duration::from_secs(90));
+        let mut config = vpn_config();
+        config["host"] = json!("");
+        config["desktopIp"] = json!("fd00::42");
+        config["port"] = json!(3399);
+        manager
+            .open_desktop_with_settings(&config.to_string())
+            .unwrap();
+        let (vpn, rdp, _, error, pid, seconds, target) = manager.get_session_info();
+        assert_eq!(vpn, "connected");
+        assert_eq!(rdp, "opening");
+        assert!(!error && pid == 0 && seconds >= 90);
+        assert_eq!(target, "[fd00::42]:3399");
+        desktop_closed(&manager.status);
+        assert!(manager.get_session_info().6.is_empty());
+        assert_eq!(manager.get_status().1, "closed");
+    }
+
+    #[test]
+    fn saved_sign_in_modes_respect_existing_seeds() {
+        let legacy = vpn_settings().totp_mode;
+        assert_eq!(legacy.seed(|| Ok(Some(1))).unwrap(), Some(1));
+        assert_eq!(legacy.seed(|| Ok(None::<u8>)).unwrap(), None);
+        assert_eq!(
+            TotpMode::Off
+                .seed::<u8>(|| panic!("unexpected lookup"))
+                .unwrap(),
+            None
+        );
+        assert!(TotpMode::Required.seed(|| Ok(None::<u8>)).is_err());
+        assert_eq!(TotpMode::Required.seed(|| Ok(Some(1))).unwrap(), Some(1));
     }
 
     fn vpn_config() -> serde_json::Value {
@@ -527,6 +607,8 @@ struct State {
     error: bool,
     rejected_saved_password: bool,
     window_pid: u32,
+    connected_at: Option<Instant>,
+    desktop_target: String,
 }
 
 impl Default for State {
@@ -539,6 +621,8 @@ impl Default for State {
             error: false,
             rejected_saved_password: false,
             window_pid: 0,
+            connected_at: None,
+            desktop_target: String::new(),
         }
     }
 }
@@ -632,6 +716,24 @@ impl Manager {
             status.message.clone(),
         )
     }
+
+    // A single snapshot keeps window actions and labels in sync. Keep the two
+    // older accessors available while an extension upgrade is pending.
+    fn get_session_info(&self) -> (String, String, String, bool, u32, u64, String) {
+        let state = self.status.lock().unwrap();
+        (
+            state.vpn.to_owned(),
+            state.rdp.to_owned(),
+            state.message.clone(),
+            state.error,
+            state.window_pid,
+            state.connected_at.map_or(0, |at| at.elapsed().as_secs()),
+            state.desktop_target.clone(),
+        )
+    }
+
+    #[zbus(signal)]
+    async fn status_changed(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
 
     fn get_window_pid(&self) -> u32 {
         self.status.lock().unwrap().window_pid
@@ -769,6 +871,8 @@ impl Manager {
             state.vpn = "off";
             state.rdp = "closed";
             state.window_pid = 0;
+            state.connected_at = None;
+            state.desktop_target.clear();
             state.message = message;
             state.error = is_error;
         });
@@ -790,7 +894,12 @@ impl Manager {
                     "Remote Desktop is already opening or open".into(),
                 ));
             }
+            let target = match &config {
+                DesktopConfig::Current(settings) => settings.display_target(),
+                DesktopConfig::Session(_) => String::new(),
+            };
             session.request_desktop(config)?;
+            state.desktop_target = target;
             state.rdp = "opening";
             state.message = "Checking the route to Remote Desktop…".into();
             state.error = false;
@@ -826,7 +935,26 @@ pub fn serve() -> Result<()> {
     });
     let flag = stopping.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+    let mut previous = None;
     while !stopping.load(Ordering::Relaxed) {
+        // Only broadcast an invalidation. The destination and status message
+        // stay in the method reply, and elapsed time needs no per-second signal.
+        let current = {
+            let state = status.lock().unwrap();
+            (
+                state.vpn,
+                state.rdp,
+                state.message.clone(),
+                state.error,
+                state.window_pid,
+                state.connected_at,
+                state.desktop_target.clone(),
+            )
+        };
+        if previous.as_ref() != Some(&current) {
+            previous = Some(current);
+            connection.emit_signal(None::<&str>, OBJECT_PATH, BUS_NAME, "StatusChanged", &())?;
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
     loop {
@@ -1362,6 +1490,7 @@ fn run_session(
                 return Ok(());
             }
             state.vpn = "connected";
+            state.connected_at = Some(Instant::now());
             state.rdp = "closed";
             state.message = if vpn.remember_failed {
                 "VPN connected. GNOME Keyring could not remember your password."
@@ -1383,6 +1512,7 @@ fn run_session(
                     .request_desktop(DesktopConfig::Session(None))
                     .is_ok()
             {
+                state.desktop_target = settings.desktop.display_target();
                 state.rdp = "opening";
                 state.message = "VPN connected. Checking the route to Remote Desktop…".into();
             }
@@ -1408,6 +1538,8 @@ fn run_session(
             state.vpn = "recovering";
             state.rdp = "closed";
             state.window_pid = 0;
+            state.connected_at = None;
+            state.desktop_target.clear();
             state.message = if resuming {
                 "Restoring the VPN after sleep…"
             } else {
@@ -1767,6 +1899,7 @@ fn complete_desktop_launch(
     }
     match result {
         Ok(client) => {
+            status.lock().unwrap().desktop_target = client.options.settings.display_target();
             notify(
                 status,
                 desktop_start_message(client.options.settings.auth, client.stage),
@@ -1801,6 +1934,7 @@ fn set_desktop(
     status.error = error;
     if desktop == "closed" {
         status.window_pid = 0;
+        status.desktop_target.clear();
     }
 }
 
@@ -2142,9 +2276,10 @@ fn saved_sign_in(
     ensure_password_prompt_allowed(rejected_saved_password, interactive)?;
     notify(status, "Checking GNOME Keyring for your VPN sign-in…");
     let seed = match keyring::forget(profile, keyring::Kind::VpnPassword)
-        .and_then(|()| keyring::lookup(profile))
+        .and_then(|()| settings.totp_mode.seed(|| keyring::lookup(profile)))
     {
         Ok(seed) => seed,
+        Err(error) if settings.totp_mode == TotpMode::Required => return Err(error),
         Err(error) => {
             eprintln!("GNOME Keyring is unavailable for VPN sign-in: {error:#}");
             notify(

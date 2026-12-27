@@ -81,6 +81,16 @@ export class WindowEffects {
         this._pickWindow();
     }
 
+    showDesktop(toggleFullscreen = false) {
+        this._pickWindow();
+        const window = this._window;
+        if (!this._isDesktopWindow(window) || !window.get_workspace()) return false;
+        if (window.minimized) window.unminimize();
+        Main.activateWindow(window);
+        if (toggleFullscreen) this._changeFullscreen(window);
+        return true;
+    }
+
     _isDesktopWindow(window) {
         return this._pid > 0 && window?.get_pid() === this._pid &&
             !window.get_transient_for() && window.get_window_type() === Meta.WindowType.NORMAL;
@@ -304,8 +314,12 @@ export class WindowEffects {
 
     _toggleFullscreen() {
         if (!this._window || global.display.focus_window !== this._window) return;
-        if (this._window.is_fullscreen()) this._window.unmake_fullscreen();
-        else this._window.make_fullscreen();
+        this._changeFullscreen(this._window);
+    }
+
+    _changeFullscreen(window) {
+        if (window.is_fullscreen()) window.unmake_fullscreen();
+        else window.make_fullscreen();
     }
 
     _minimize() {

@@ -7,7 +7,11 @@ const path = '/io/github/vladimirmoushkov/VpnRdpGnome';
 export function request(method, cancellable, config) {
     const parameters = config instanceof GLib.Variant ? config :
         config === undefined ? null : new GLib.Variant('(s)', [JSON.stringify(config)]);
-    return new Promise((resolve, reject) => Gio.DBus.session.call(name, path, name, method, parameters,
+    return call(name, method, parameters, cancellable);
+}
+
+function call(destination, method, parameters, cancellable) {
+    return new Promise((resolve, reject) => Gio.DBus.session.call(destination, path, destination, method, parameters,
         null, Gio.DBusCallFlags.NONE, 5000, cancellable, (bus, result) => {
             try {
                 resolve(bus.call_finish(result).deepUnpack());
@@ -54,6 +58,7 @@ export function configFrom(settings) {
         vpnSubnet: settings.get_string('vpn-subnet'),
         vpnUser: settings.get_string('vpn-user').trim(),
         useKeyring: settings.get_boolean('use-keyring'),
+        totpMode: settings.get_string('totp-mode'),
         recoverVpn: settings.get_boolean('recover-vpn'),
         resumeVpn: settings.get_boolean('resume-vpn'),
     };
@@ -63,10 +68,10 @@ export function connectionIssue(method, config) {
     if (method !== 'OpenDesktopWithSettings' && !config.profile.startsWith('/'))
         return 'Choose an OpenVPN profile on the VPN tab.';
     if (!config.host && !config.desktopIp)
-        return 'Save a desktop hostname or IP address on the General tab.';
+        return 'Save a desktop hostname or IP address on the Remote Desktop tab.';
     if (method === 'Connect') return '';
     if (config.auth === 'entra' && (!config.host || Gio.InetAddress.new_from_string(config.host)))
-        return 'Save the registered hostname for Microsoft Entra on the General tab.';
+        return 'Save the registered hostname for Microsoft Entra on the Remote Desktop tab.';
     if (!config.rdpUser)
         return 'Enter a Windows username or Entra email on the Remote Desktop tab.';
     return '';
@@ -103,4 +108,110 @@ export function desktopAddress(settings) {
         }
     }
     return {host, ip};
+}
+
+export const shellName = name + '.Shell';
+
+// Only the Shell extension can activate a Wayland window across workspaces.
+// The caller cannot select an arbitrary PID or cause a new RDP sign-in.
+export function exportDesktopControl(show) {
+    const object = Gio.DBusExportedObject.wrapJSObject(`
+        <node><interface name="${shellName}">
+            <method name="ShowDesktop"><arg type="b" direction="out"/></method>
+        </interface></node>`, {ShowDesktop: show});
+    object.export(Gio.DBus.session, path);
+    const owner = Gio.bus_own_name_on_connection(Gio.DBus.session, shellName,
+        Gio.BusNameOwnerFlags.NONE, null, null);
+    return () => {
+        Gio.bus_unown_name(owner);
+        object.unexport();
+    };
+}
+
+export async function showDesktop(cancel) {
+    const [shown] = await call(shellName, 'ShowDesktop', null, cancel);
+    if (!shown) throw new Error('The desktop window is not available yet.');
+}
+
+export async function readSession(cancel) {
+    try {
+        const [vpn, rdp, message, error, pid, seconds, target] = await request('GetSessionInfo', cancel);
+        return {vpn, rdp, message, error, pid, seconds, target};
+    } catch (error) {
+        // The previous service can still be running immediately after an upgrade.
+        if (!error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD)) throw error;
+        const [vpn, rdp, message] = await request('GetStatus', cancel);
+        const [pid] = rdp === 'open' || rdp === 'signed-in' ? await request('GetWindowPid', cancel) : [0];
+        return {vpn, rdp, message, pid};
+    }
+}
+
+export function watchSession(cancel, update) {
+    let refreshing = false;
+    let pending = false;
+    async function refresh() {
+        if (cancel.is_cancelled()) return;
+        if (refreshing) {
+            pending = true;
+            return;
+        }
+        refreshing = true;
+        let state;
+        try {
+            state = await readSession(cancel);
+        } catch {
+            state = {message: 'VPN service unavailable', error: true};
+        } finally {
+            refreshing = false;
+        }
+        if (cancel.is_cancelled()) return;
+        update(state);
+        if (pending) {
+            pending = false;
+            refresh();
+        }
+    }
+    const signal = Gio.DBus.session.signal_subscribe(name, name, 'StatusChanged', path, null,
+        Gio.DBusSignalFlags.NONE, refresh);
+    // Refresh the duration, notice service restarts and support older services.
+    const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+        refresh();
+        return GLib.SOURCE_CONTINUE;
+    });
+    cancel.connect(() => {
+        GLib.source_remove(timer);
+        Gio.DBus.session.signal_unsubscribe(signal);
+    });
+    refresh();
+    return refresh;
+}
+
+export function sessionView(state, config) {
+    const {vpn, rdp, seconds} = state;
+    const active = rdp === 'open' || rdp === 'signed-in';
+    const connected = vpn === 'connected';
+    const opening = rdp === 'opening';
+    const busy = vpn === 'connecting' || vpn === 'recovering';
+    const canLaunch = (connected || vpn === 'off') && !active && !opening;
+    const method = connected ? 'OpenDesktopWithSettings' : 'ConnectAndOpenDesktop';
+    let vpnText = {off: 'Disconnected', connecting: 'Connecting…', connected: 'Connected',
+        disconnecting: 'Disconnecting…', recovering: 'Recovering…'}[vpn] ?? 'Unavailable';
+    if (connected && seconds !== undefined) {
+        const minutes = Math.floor(seconds / 60);
+        const time = minutes < 1 ? 'Just now' : minutes < 60 ? `${minutes} min` :
+            `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+        vpnText += ' · ' + time;
+    }
+    const rdpText = {closed: 'Disconnected', opening: 'Signing in…', open: 'Connected',
+        'signed-in': 'Signed in'}[rdp] ?? 'Unavailable';
+    const saved = desktopLabel(config);
+    const target = active || opening ? state.target || 'Remote Desktop' : saved;
+    const connectLabel = connected ? 'Connect RDP' : 'Connect VPN + RDP';
+    const disconnectLabel = vpn === 'recovering' ? 'Cancel recovery' : busy ? 'Cancel VPN' : 'Disconnect VPN';
+    const closeLabel = opening ? 'Cancel RDP sign-in' : 'Disconnect RDP';
+    const routine = ['VPN disconnected', 'VPN connected', 'Remote Desktop connected',
+        'Remote Desktop signed in', 'VPN connected. Choose Connect RDP when the Windows PC is available.'];
+    const detail = routine.includes(state.message) && !state.error ? '' : state.message || '';
+    return {active, connected, opening, busy, canLaunch, method, vpnText, rdpText, detail,
+        saved, target, connectLabel, disconnectLabel, closeLabel};
 }

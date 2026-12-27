@@ -1,46 +1,88 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {configFrom, connectionIssue, desktopConfigFrom, desktopLabel, request} from './connection.js';
+import {configFrom, connectionIssue, desktopConfigFrom, exportDesktopControl,
+    request, sessionView, watchSession} from './connection.js';
 import {WindowEffects} from './window-effects.js';
+
+function infoRow(menu) {
+    const row = new PopupMenu.PopupMenuItem('', {reactive: false, can_focus: false});
+    row.label.clutter_text.set_line_wrap(true);
+    row.label.set_width(305);
+    menu.addMenuItem(row);
+    return row;
+}
 
 export default class VpnRdpGnome extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._effects = new WindowEffects(this._settings);
         this._cancel = new Gio.Cancellable();
+        this._state = {message: 'Checking connection…'};
         this._indicator = new PanelMenu.Button(0, 'VPN Remote Desktop');
         this._icon = new St.Icon({icon_name: 'network-vpn-disabled-symbolic', style_class: 'system-status-icon'});
         this._indicator.add_child(this._icon);
         const menu = this._indicator.menu;
-        this._status = new PopupMenu.PopupMenuItem('VPN disconnected', {reactive: false, can_focus: false});
-        this._status.label.clutter_text.set_line_wrap(true);
-        this._status.label.set_width(305);
-        menu.addMenuItem(this._status);
+        this._target = infoRow(menu);
+        this._target.label.add_style_class_name('heading');
+        this._status = infoRow(menu);
+        this._message = infoRow(menu);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._open = menu.addAction('Connect VPN + RDP', () => this._startConnection(this._view.method));
         this._connect = menu.addAction('Connect VPN', () => this._startConnection('Connect'));
-        this._disconnect = menu.addAction('Disconnect VPN', () => this._call('Disconnect'));
-        this._open = menu.addAction('Connect RDP', () => {
-            this._startConnection(this._vpn === 'connected' ? 'OpenDesktopWithSettings' : 'ConnectAndOpenDesktop');
-        });
-        this._open.label.clutter_text.set_line_wrap(true);
-        this._open.label.set_width(305);
-        this._settings.connectObject('changed', () => this._updateOpenLabel(), this._indicator);
-        this._close = menu.addAction('Close Remote Desktop', () => this._call('CloseDesktop'));
+        this._showDesktop = menu.addAction('Show desktop', () => this._activate(false));
+        this._fullscreen = menu.addAction('Toggle full screen', () => this._activate(true));
+        this._close = menu.addAction('Disconnect RDP', () => this._call('CloseDesktop'));
+        this._disconnect = menu.addAction('Disconnect VPN', () => this._disconnectVpn());
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         menu.addAction('Preferences', () => this.openPreferences(), 'emblem-system-symbolic');
         Main.panel.addToStatusArea(this.uuid, this._indicator);
-        this._show('', '', 'VPN disconnected');
-        this._statusErrorLogged = false;
-        this._refresh();
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
-            this._refresh();
-            return GLib.SOURCE_CONTINUE;
+        this._settings.connectObject('changed', () => this._render(), this._indicator);
+        this._unexport = exportDesktopControl(() => this._effects.showDesktop());
+        this._render();
+        this._refresh = watchSession(this._cancel, state => {
+            this._state = state;
+            this._effects.setPid(state.pid || 0);
+            this._render();
         });
+        menu.connect('open-state-changed', (_, open) => {
+            if (open) this._refresh();
+        });
+    }
+
+    _activate(fullscreen) {
+        this._indicator.menu.close();
+        if (!this._effects.showDesktop(fullscreen))
+            Main.notify('VPN Remote Desktop', 'The desktop window is not available yet.');
+    }
+
+    _disconnectVpn() {
+        if (!this._view.active && !this._view.opening) {
+            this._call('Disconnect');
+            return;
+        }
+        if (this._dialog) return;
+        const dialog = new ModalDialog.ModalDialog();
+        this._dialog = dialog;
+        dialog.connect('destroy', () => this._dialog = null);
+        dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
+            title: 'Disconnect VPN?',
+            description: this._view.opening ? 'This will cancel Remote Desktop sign-in.' :
+                'This will also close your Remote Desktop connection.',
+        }));
+        dialog.addButton({label: 'Cancel', key: Clutter.KEY_Escape, action: () => dialog.close()});
+        dialog.addButton({label: 'Disconnect VPN', action: () => {
+            dialog.close();
+            if (this._view.connected) this._call('Disconnect');
+        }}).add_style_class_name('destructive-action');
+        this._indicator.menu.close();
+        if (!dialog.open()) dialog.destroy();
     }
 
     async _call(method, config) {
@@ -51,13 +93,6 @@ export default class VpnRdpGnome extends Extension {
         } catch (error) {
             if (!cancel.is_cancelled()) Main.notify('VPN Remote Desktop', error.message);
         }
-    }
-
-    _updateOpenLabel() {
-        const target = desktopLabel(desktopConfigFrom(this._settings));
-        const action = this._vpn === 'connected' ? 'Connect RDP' : 'Connect VPN + RDP';
-        const label = target ? `${action} · ${target}` : action;
-        if (this._open.label.text !== label) this._open.label.text = label;
     }
 
     _startConnection(method) {
@@ -71,66 +106,45 @@ export default class VpnRdpGnome extends Extension {
         this._call(method, config);
     }
 
-    async _refresh() {
-        const cancel = this._cancel;
-        if (!cancel || this._refreshing === cancel) return;
-        this._refreshing = cancel;
-        try {
-            const [vpn, rdp, message] = await request('GetStatus', cancel);
-            if (cancel.is_cancelled()) return;
-            this._statusErrorLogged = false;
-            this._show(vpn, rdp, message);
-            const active = rdp === 'open' || rdp === 'signed-in';
-            const [pid] = active ? await request('GetWindowPid', cancel).catch(() => [0]) : [0];
-            if (!cancel.is_cancelled()) this._effects.setPid(pid);
-        } catch (error) {
-            if (!cancel.is_cancelled()) {
-                if (!this._statusErrorLogged) {
-                    console.error('VPN Remote Desktop status refresh failed:', error.message);
-                    this._statusErrorLogged = true;
-                }
-                this._effects.setPid(0);
-                this._show('', '', 'VPN service unavailable');
-            }
-        } finally {
-            if (this._refreshing === cancel) this._refreshing = null;
-        }
-    }
-
-    // Polling repaints nothing unless the state really changed, so the menu
-    // stays steady between steps instead of jumping on every refresh.
-    _show(vpn, rdp, message) {
-        this._vpn = vpn;
-        this._updateOpenLabel();
-        const connected = vpn === 'connected';
-        const busy = vpn === 'connecting' || vpn === 'disconnecting' || vpn === 'recovering';
-        const desktop = rdp === 'open' || rdp === 'signed-in';
-        const opening = rdp === 'opening';
+    _render() {
+        const config = configFrom(this._settings);
+        const view = sessionView(this._state, config);
+        this._view = view;
+        const {connected, active, opening, busy, canLaunch} = view;
+        const {vpn} = this._state;
+        const issue = canLaunch && connectionIssue(view.method, config);
         const updates = [
             [this._icon, 'icon_name', connected ? 'network-vpn-symbolic' : busy ? 'network-vpn-acquiring-symbolic' : 'network-vpn-disabled-symbolic'],
-            [this._status.label, 'text', message || 'VPN disconnected'],
-            [this._connect, 'visible', vpn === 'off'],
-            [this._disconnect, 'visible', connected || vpn === 'connecting' || vpn === 'recovering'],
-            [this._disconnect.label, 'text', connected ? 'Disconnect VPN' : vpn === 'recovering' ? 'Cancel VPN recovery' : 'Cancel VPN sign-in'],
-            [this._open, 'visible', (connected || vpn === 'off') && !desktop && !opening],
-            [this._close, 'visible', connected && (desktop || opening)],
-            [this._close.label, 'text', opening ? 'Cancel RDP sign-in' : 'Close Remote Desktop'],
+            [this._target.label, 'text', view.target || 'VPN Remote Desktop'],
+            [this._status.label, 'text', `VPN · ${view.vpnText}\nRDP · ${view.rdpText}`],
+            [this._message, 'visible', Boolean(view.detail)],
+            [this._message.label, 'text', view.detail],
+            [this._open, 'visible', canLaunch],
+            [this._open.label, 'text', issue ? 'Set up connection…' : view.connectLabel],
+            [this._connect, 'visible', vpn === 'off' && !connectionIssue('Connect', config)],
+            [this._showDesktop, 'visible', connected && active],
+            [this._fullscreen, 'visible', connected && active],
+            [this._close, 'visible', connected && (active || opening)],
+            [this._close.label, 'text', view.closeLabel],
+            [this._disconnect, 'visible', connected || busy],
+            [this._disconnect.label, 'text', view.disconnectLabel],
         ];
         for (const [widget, property, value] of updates) {
-            if (widget[property] !== value)
-                widget[property] = value;
+            if (widget[property] !== value) widget[property] = value;
         }
     }
 
     disable() {
-        if (this._timer) GLib.source_remove(this._timer);
-        this._timer = 0;
         this._cancel?.cancel();
         this._cancel = null;
+        this._unexport?.();
+        this._unexport = null;
+        this._dialog?.destroy();
         this._effects?.destroy();
         this._effects = null;
         this._indicator?.destroy();
         this._indicator = null;
         this._settings = null;
+        this._refresh = null;
     }
 }

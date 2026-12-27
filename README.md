@@ -40,16 +40,26 @@ If GNOME has not discovered the system extension yet, log out and back in, then 
 
 ## Connect
 
-1. In **General**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
-2. In **VPN**, choose the original `.ovpn` file and enter the VPN username. If you enter a code from a separate authenticator, leave **Use saved credentials** off and sign in through NetworkManager. For password-only sign-in, enter the VPN password and select **Save** to use it from GNOME Keyring.
-3. In **Remote Desktop**, choose **Classic Windows** or **Microsoft Entra**, then enter the port and username. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
-4. When the Windows PC is available, choose **Connect VPN + RDP** on **General** or in the top-bar menu. If the VPN is already up, choose **Connect RDP**. Use **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
+These instructions cover the 0.6.0 development branch. For the published packages above, use the [0.5.14 connection guide](https://github.com/vladimirmoushkov/vpn-rdp-gnome/blob/v0.5.14/README.md#connect).
 
-Saving a password or TOTP seed turns on **Use saved credentials**. Passwords are saved per profile and VPN username. A TOTP seed belongs to the profile. Both are stored in the persistent keyring and accessible to your signed-in account. Use **Remove** next to each saved item to delete it. Turn off **Use saved credentials** to switch back to manual sign-in.
+1. On **Home**, choose **Set up VPN**. Select the original `.ovpn` file and enter the VPN username. Leave **Ask every time** selected if you use NetworkManager and a separate authenticator.
+2. On **Remote Desktop**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
+3. Choose **Classic Windows** or **Microsoft Entra**, enter your username or email and check the port. You can enable full-screen or multi-monitor display, clipboard sharing, and security-key or smart-card redirection.
+4. On **Home** or in the top-bar menu, choose **Connect VPN + RDP**. If the VPN is already up, choose **Connect RDP**. Choose **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
+
+**Home** and the top-bar menu show the VPN duration and desktop state separately. With the Shell extension enabled, **Show desktop** brings the existing window forward, including from another workspace, without signing in again. The menu also lets you toggle full screen. **Disconnect RDP** keeps the VPN connected. **Disconnect VPN** asks for confirmation if it would also close the desktop or interrupt its sign-in.
+
+### VPN sign-in
+
+On **VPN**, choose **Saved password** to save and use a password without adding a code. Choose **Password + TOTP** to require a saved authenticator seed. Upgrades with saved credentials retain automatic seed detection until you select a different method.
+
+Passwords are saved per profile and VPN username. A TOTP seed belongs to the profile. Both are stored in GNOME Keyring and accessible to your signed-in account. Switching methods keeps existing secrets. To delete one, select the method that shows it and choose **Remove**. Select **Ask every time** to return to manual sign-in.
 
 If your profile permits local authenticator enrollment, enter a Base32 seed or use the `hex:` prefix. Match the algorithm and period to your enrollment before saving the seed. The app adds a fresh six-digit code to the saved password. With only a seed saved, it asks for your password and offers to remember it. If the VPN rejects saved credentials, choose **Connect VPN** to sign in again.
 
-**General → VPN routing → VPN subnet** is blank by default. The VPN then routes only to the desktop IP using an IPv4 `/32` or IPv6 `/128` route. To reach a network through the tunnel, enter its subnet, such as `10.20.0.0/16` or `10.20.0.0/255.255.0.0`, apply it and reconnect the VPN. The app adds an individual route for any desktop IP outside that subnet.
+### Routing and desktop settings
+
+**VPN → VPN routing → VPN subnet** is blank by default. The VPN then routes only to the desktop IP using an IPv4 `/32` or IPv6 `/128` route. To reach a network through the tunnel, enter its subnet, such as `10.20.0.0/16` or `10.20.0.0/255.255.0.0`, apply it and reconnect the VPN. The app adds an individual route for any desktop IP outside that subnet.
 
 **Connect RDP** applies your current desktop settings over the active VPN. If you change the desktop address to one outside the active VPN routes, reconnect the VPN to update those routes.
 

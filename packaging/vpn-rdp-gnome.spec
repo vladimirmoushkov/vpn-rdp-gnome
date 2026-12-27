@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.5.14
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,6 +53,10 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.6.0-1
+- Add Home, live VPN and desktop status, window restore and disconnect confirmation.
+- Simplify manual, saved-password and authenticator sign-in.
+
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.5.14-1
 - Apply current desktop settings over the active VPN and guard unsaved addresses.
 - Improve sign-in feedback, keyring handling, login recovery and notifications.

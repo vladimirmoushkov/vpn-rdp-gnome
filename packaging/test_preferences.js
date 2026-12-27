@@ -34,19 +34,32 @@ const {default: Adw} = await import('gi://Adw?version=1');
 const {default: Gtk} = await import('gi://Gtk?version=4.0');
 const {buildPreferences} = await import('../extension/preferences.js');
 
+const {configFrom, exportDesktopControl, sessionView} = await import('../extension/connection.js');
 const name = 'io.github.vladimirmoushkov.VpnRdpGnome';
 const directory = GLib.dir_make_tmp('vpn-rdp-preferences-XXXXXX');
 const helper = `${directory}/helper`;
 const profile = `${directory}/example.ovpn`;
 const launches = [];
+let shown = 0;
+let disconnects = 0;
+let snapshot = ['off', 'closed', 'VPN disconnected', false, 0, 0, ''];
+function update(...values) {
+    snapshot = values;
+    service.emit_signal('StatusChanged', null);
+}
 const service = Gio.DBusExportedObject.wrapJSObject(`
     <node><interface name="${name}">
-        <method name="GetStatus">
+        <method name="GetSessionInfo">
             <arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/>
+            <arg type="b" direction="out"/><arg type="u" direction="out"/><arg type="t" direction="out"/>
+            <arg type="s" direction="out"/>
         </method>
+        <signal name="StatusChanged"/>
+        <method name="Disconnect"/>
         <method name="OpenDesktopWithSettings"><arg type="s" direction="in"/></method>
     </interface></node>`, {
-    GetStatus: () => ['connected', 'closed', 'VPN connected'],
+    GetSessionInfo: () => snapshot,
+    Disconnect() { disconnects++; },
     OpenDesktopWithSettings(config) {
         launches.push(JSON.parse(config));
     },
@@ -101,14 +114,29 @@ case "$2" in
 esac
 `);
     GLib.chmod(helper, 0o700);
-    settings.set_string('host', 'first.example.invalid');
-    settings.set_string('rdp-user', 'user@example.invalid');
     buildPreferences(window, settings, helper);
     window.present();
     const rows = new Map([...widgets(window)].filter(widget => widget instanceof Adw.PreferencesRow)
         .map(row => [row.title, row]));
     const row = title => rows.get(title);
+    const page = title => [...widgets(window)].find(widget => widget instanceof Adw.PreferencesPage && widget.title === title);
+    assert(window.get_visible_page() === page('Home'), 'Preferences should open on Home');
+    await waitFor(() => button(window, 'Set up VPN')?.sensitive, 'Missing setup action');
+    button(window, 'Set up VPN').emit('clicked');
+    assert(window.get_visible_page() === page('VPN'), 'Setup did not open VPN settings');
+    settings.set_string('profile', profile);
+    window.set_visible_page(page('Home'));
+    button(window, 'Set up Remote Desktop').emit('clicked');
+    assert(window.get_visible_page() === page('Remote Desktop'), 'Setup did not open Remote Desktop');
+    settings.set_string('host', 'first.example.invalid');
+    settings.set_string('rdp-user', 'user@example.invalid');
+    window.set_visible_page(page('Home'));
+    assert(button(window, 'Connect VPN + RDP')?.sensitive, 'Missing combined action');
+    update('connecting', 'closed', 'Preparing VPN…', false, 0, 0, '');
+    await waitFor(() => button(window, 'Cancel VPN')?.sensitive, 'Missing VPN cancellation');
+    update('connected', 'closed', 'VPN connected', false, 0, 3900, '');
     await waitFor(() => button(window, 'Connect RDP')?.sensitive, 'Missing RDP action for an active VPN');
+    assert(row('Split-tunnel VPN').subtitle.includes('1 h 5 min'), 'Incorrect VPN duration');
     const connect = button(window, 'Connect RDP');
     external.set_uint('port', 3399);
     external.set_string('auth', 'entra');
@@ -125,8 +153,48 @@ esac
     assert(launches.length === 1 && launches[0].host === 'second.example.invalid' &&
         launches[0].port === 3399 && launches[0].auth === 'entra', 'Incorrect RDP target or settings');
 
+    update('connected', 'opening', 'Signing in…', false, 0, 3900, 'second.example.invalid:3399');
+    await waitFor(() => button(window, 'Cancel RDP sign-in')?.sensitive, 'Missing RDP cancellation');
+    update('connected', 'signed-in', 'Remote Desktop signed in', false, 42, 3901, 'second.example.invalid:3399');
+    await waitFor(() => button(window, 'Show desktop'), 'Missing restore action');
+    assert(!button(window, 'Show desktop').sensitive, 'Restore enabled without the Shell extension');
+    const unexport = exportDesktopControl(() => { shown++; return true; });
+    try {
+        await waitFor(() => button(window, 'Show desktop').sensitive, 'Restore disabled with Shell integration');
+        external.set_string('host', 'next.example.invalid');
+        const title = [...widgets(page('Home'))].find(w => w instanceof Gtk.Label && w.has_css_class('title-1'));
+        assert(title.label === 'second.example.invalid:3399', 'Saved settings replaced the live session label');
+        button(window, 'Show desktop').emit('clicked');
+        await waitFor(() => shown === 1, 'Shell did not receive a restore request');
+        assert(launches.length === 1, 'Showing the desktop opened another session');
+        button(window, 'Disconnect VPN').emit('clicked');
+        await waitFor(() => window.visible_dialog instanceof Adw.AlertDialog, 'No disconnect confirmation');
+        window.visible_dialog.close();
+        await waitFor(() => !window.visible_dialog, 'Confirmation did not close');
+        assert(disconnects === 0, 'Cancelling confirmation disconnected the VPN');
+    } finally {
+        unexport();
+    }
+    update('connected', 'closed', 'Desktop offline', true, 0, 3902, '');
+    await waitFor(() => button(window, 'Connect RDP')?.sensitive, 'No retry action after failure');
+    assert([...widgets(page('Home'))].some(w => w instanceof Gtk.Label && w.label === 'Desktop offline' &&
+        w.has_css_class('error')), 'Connection error was hidden');
+    const view = sessionView({vpn: 'recovering', rdp: 'closed'}, configFrom(settings));
+    assert(!view.canLaunch && view.busy, 'Recovery must only offer cancellation');
+    settings.set_string('profile', '');
     assert(!button(row('TOTP seed in Keyring'), 'Remove').sensitive, 'Remove available without a profile');
     settings.set_string('profile', profile);
+    const method = row('VPN sign-in');
+    assert(method.selected === 0 && !configFrom(settings).useKeyring, 'Default sign-in is not manual');
+    external.set_boolean('use-keyring', true);
+    assert(method.selected === 3 && configFrom(settings).totpMode === 'auto', 'Lost legacy automatic seed detection');
+    method.selected = 2;
+    assert(configFrom(settings).totpMode === 'required' && configFrom(settings).useKeyring, 'TOTP mode lost');
+    row('TOTP seed').text = 'synthetic';
+    method.selected = 0;
+    assert(!configFrom(settings).useKeyring && !row('TOTP seed').text, 'Manual mode retained a pending seed');
+    method.selected = 1;
+    assert(configFrom(settings).totpMode === 'off' && configFrom(settings).useKeyring, 'Password mode may use a seed');
     for (const user of ['a', 'al', 'ali', 'alice']) row('VPN username').text = user;
     const status = row('Password in Keyring');
     await waitFor(() => status.subtitle.startsWith('No password saved'), 'Missing initial password status');
@@ -141,7 +209,7 @@ esac
 }
 
 Adw.init();
-const window = new Adw.PreferencesWindow();
+const window = new Adw.PreferencesWindow({default_width: 650, default_height: 730});
 service.export(Gio.DBus.session, '/io/github/vladimirmoushkov/VpnRdpGnome');
 const owner = await new Promise((resolve, reject) => {
     const id = Gio.bus_own_name_on_connection(Gio.DBus.session, name, Gio.BusNameOwnerFlags.NONE,

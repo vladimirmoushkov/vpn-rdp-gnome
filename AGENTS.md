@@ -8,6 +8,7 @@ VPN Remote Desktop for GNOME targets GNOME Shell 51 on Linux. It uses NetworkMan
 - `src/profile.rs`, `src/network.rs`, and `src/vpn_sign_in.rs` handle profile staging and import, kernel route checks, and NetworkManager sign-in. `src/keyring.rs` handles saved credentials. `src/rdp_ui.rs` handles FreeRDP configuration and certificate review.
 - `extension/` contains the GNOME Shell extension, shared Adwaita preferences, standalone settings app, autostart, and GSettings schema. Keep `configFrom()` in `extension/connection.js`, Rust's `Settings`, and schema defaults compatible with existing installations.
 - `packaging/` contains the systemd user and D-Bus units, Polkit and `/etc/hosts` helper, Entra helpers, and common install staging. Package entry points are `PKGBUILD`, `packaging/vpn-rdp-gnome.spec`, and `debian/rules`.
+- Home and the top-bar menu use `sessionView()` and `watchSession()` in `extension/connection.js`. Keep the older D-Bus methods available during upgrades. Only the Shell extension activates a tracked desktop window.
 
 ## Behavior to preserve
 
