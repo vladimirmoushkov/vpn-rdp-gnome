@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.10.0
+Version:        0.10.1
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,6 +53,9 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Mon Dec 28 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.10.1-1
+- Keep full screen on the monitor the window is on and remember the last monitor per profile.
+
 * Sun Dec 27 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.10.0-1
 - Size windowed desktops using the current monitor and per-profile window percentage.
 - Keep maximize separate from full screen and remember explicit mode changes.

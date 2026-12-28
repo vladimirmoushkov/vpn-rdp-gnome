@@ -145,6 +145,14 @@ export class WindowEffects {
                 this._workspaceToReturnTo()?.activate(global.get_current_time());
             this._detachWindow();
         }));
+        // A session that opens in full screen takes the monitor it was last
+        // used on instead of always claiming the primary one.
+        if (selected.is_fullscreen() && !this._multimon) {
+            const remembered = this._settings.get_int('fullscreen-monitor');
+            if (remembered >= 0 && remembered < global.display.get_n_monitors() &&
+                remembered !== selected.get_monitor())
+                selected.move_to_monitor(remembered);
+        }
         this._windowChanged();
         if (selected.is_fullscreen()) this._fullscreenChanged();
         this._update();
@@ -156,10 +164,14 @@ export class WindowEffects {
         const manager = global.display.get_workspace_manager();
         const time = global.get_current_time();
         if (fullscreen && !this._desktopWorkspace) {
-            this._returnWorkspace = window.get_workspace();
-            if (Meta.prefs_get_workspaces_only_on_primary() && !window.is_on_primary_monitor())
-                window.move_to_monitor(global.display.get_primary_monitor());
-            if (!window.is_on_all_workspaces()) {
+            this._rememberMonitor();
+            // Keep the window on the monitor it is on. A dedicated desktop
+            // workspace cannot isolate a window on another monitor when
+            // workspaces follow the primary one, so only the primary monitor
+            // gets the workspace swap.
+            const isolate = !Meta.prefs_get_workspaces_only_on_primary() || window.is_on_primary_monitor();
+            if (isolate && !window.is_on_all_workspaces()) {
+                this._returnWorkspace = window.get_workspace();
                 const activate = manager.get_active_workspace() === this._returnWorkspace;
                 this._desktopWorkspace = manager.append_new_workspace(false, time);
                 window.change_workspace(this._desktopWorkspace);
@@ -175,6 +187,14 @@ export class WindowEffects {
             }
         }
         this._update();
+    }
+
+    _rememberMonitor() {
+        const window = this._window;
+        if (this._multimon || !window?.is_fullscreen()) return;
+        const monitor = window.get_monitor();
+        if (monitor >= 0 && monitor !== this._settings.get_int('fullscreen-monitor'))
+            this._settings.set_int('fullscreen-monitor', monitor);
     }
 
     _workspaceToReturnTo() {
@@ -200,6 +220,7 @@ export class WindowEffects {
         const remoteFocused = Boolean(focused);
         this._setRemoteKeyboardFocus(remoteFocused);
         this._setBindings(remoteFocused);
+        this._rememberMonitor();
         if (!window || !this._glow || !this._controls) return;
 
         const fullscreen = window.is_fullscreen();

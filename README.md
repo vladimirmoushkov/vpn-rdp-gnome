@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.10.0-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.10.1-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.10.0
+  --source-ref refs/tags/v0.10.1
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.10.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.10.1-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.10.0-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.10.1-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.10.0.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.10.1.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -102,7 +102,7 @@ For Entra connections, turn on **Reuse Microsoft sign-in** under **Remote Deskto
 
 ### Desktop window and keyboard
 
-The first connection opens full screen. With the extension enabled, full screen moves the desktop to its own GNOME workspace. Drag the controls by the grip to dock them along the top, left or right edge. Exiting full screen restores the previous workspace.
+The first connection opens full screen. Full screen follows the window's monitor and remembers the last monitor used for the profile. With the extension enabled, full screen on the primary monitor moves the desktop to its own GNOME workspace. Drag the controls by the grip to dock them along the top, left or right edge. Exiting full screen restores the previous workspace.
 
 Turn off **Remote Desktop → Display → Open in full screen** to set **Window size (%)** for the selected profile. Choose 50–90% of the screen width and height. The default is 85%, with room for the panel and title bar. Changes apply on the next RDP connection. Multiple-monitor mode manages its own size. Home uses the primary display reported by the extension, falling back to the first GTK display if the extension is unavailable.
 
