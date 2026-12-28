@@ -1,4 +1,4 @@
-vpn-rdp-gnome (0.10.1~ubuntu26.10) UNRELEASED; urgency=medium
+vpn-rdp-gnome (0.10.1~ubuntu26.10) stonking; urgency=medium
 
   * Keep full screen on the monitor the window is on and remember the
     last monitor used for each profile instead of always claiming the
