@@ -67,6 +67,7 @@ export default class TestPreview extends Extension {
         assert(config.windowScale === 1 && config.windowSize.join() === '1088,680',
             'Panel did not size the desktop for the virtual monitor');
         await this._testShortcuts(win);
+        await this._testFullscreenMonitor(win);
         menu.open({animate: false});
         await pause(300);
         assert(!preview._clone && preview._toggle.visible, 'Preview must start off');
@@ -166,5 +167,53 @@ export default class TestPreview extends Extension {
             'Client-initiated full screen changed saved preferences');
         win.unmake_fullscreen();
         await pause(500);
+    }
+
+    async _testFullscreenMonitor(win) {
+        if (global.display.get_n_monitors() < 2) return;
+        const effects = this._effects;
+        // Full screen must follow the window's monitor, and the extension
+        // must remember the monitor for the next session.
+        win.move_to_monitor(1);
+        await pause(450);
+        assert(win.get_monitor() === 1, 'Window did not move to the secondary monitor');
+        this._settings.set_int('fullscreen-monitor', -1);
+        effects._changeFullscreen(win);
+        await pause(600);
+        assert(win.is_fullscreen() && win.get_monitor() === 1,
+            'Full screen moved to the primary monitor');
+        assert(this._settings.get_int('fullscreen-monitor') === 1,
+            'Secondary monitor not remembered');
+        assert(!effects._desktopWorkspace, 'Secondary monitor got a desktop workspace');
+        effects._changeFullscreen(win);
+        await pause(600);
+        assert(!win.is_fullscreen() && win.get_monitor() === 1,
+            'Leaving full screen moved the window off its monitor');
+        win.move_to_monitor(0);
+        await pause(450);
+        effects._changeFullscreen(win);
+        await pause(600);
+        assert(win.is_fullscreen() && win.get_monitor() === 0 && effects._desktopWorkspace,
+            'Primary monitor lost its desktop workspace');
+        assert(this._settings.get_int('fullscreen-monitor') === 0,
+            'Primary monitor not remembered');
+        effects._changeFullscreen(win);
+        await pause(600);
+        assert(!win.is_fullscreen() && !effects._desktopWorkspace,
+            'Desktop workspace not restored');
+        // A new session that opens in full screen is picked while already
+        // full screen, mirroring a FreeRDP launch on the primary monitor.
+        win.move_to_monitor(0);
+        this._settings.set_int('fullscreen-monitor', 1);
+        effects._detachWindow();
+        win.make_fullscreen();
+        await pause(450);
+        effects.setPid(win.get_pid());
+        await pause(450);
+        assert(win.is_fullscreen() && win.get_monitor() === 1,
+            'Full-screen session did not open on the remembered monitor');
+        win.unmake_fullscreen();
+        await pause(450);
+        win.move_to_monitor(0);
     }
 }

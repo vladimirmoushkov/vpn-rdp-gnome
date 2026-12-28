@@ -104,6 +104,8 @@ For Entra connections, turn on **Reuse Microsoft sign-in** under **Remote Deskto
 
 The first connection opens full screen. With the extension enabled, full screen moves the desktop to its own GNOME workspace. Drag the controls by the grip to dock them along the top, left or right edge. Exiting full screen restores the previous workspace.
 
+In the **0.10.1 development version**, full screen follows the window's monitor and remembers the last monitor used for the profile. Only full screen on the primary monitor gets its own workspace.
+
 Turn off **Remote Desktop → Display → Open in full screen** to set **Window size (%)** for the selected profile. Choose 50–90% of the screen width and height. The default is 85%, with room for the panel and title bar. Changes apply on the next RDP connection. Multiple-monitor mode manages its own size. Home uses the primary display reported by the extension, falling back to the first GTK display if the extension is unavailable.
 
 **Maximize** fills the available workspace. Use **Ctrl+Shift+F**, the top-bar menu or the floating controls to change the saved full-screen preference. FreeRDP may briefly disable resizing while Windows negotiates display support. GNOME can hide the native maximize button during that time.

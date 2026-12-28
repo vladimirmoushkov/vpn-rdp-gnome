@@ -38,10 +38,12 @@ cp packaging/test_preview.js "$ext/extension.js"
 glib-compile-schemas --strict "$ext/schemas"
 gsettings set org.gnome.shell enabled-extensions "['$uuid']"
 gsettings set org.gnome.shell welcome-dialog-last-shown-version "'99.0'"
+# Match the common multi-monitor setup that used to drag full screen to the primary monitor.
+gsettings set org.gnome.mutter workspaces-only-on-primary true
 args=()
 if [ "$VPN_RDP_TEST_BACKEND" = wayland ]; then args+=(--no-x11); fi
 gnome-shell --headless --wayland "${args[@]}" --wayland-display=test-vpn \
-    --virtual-monitor=1280x800 >"$HOME/shell.log" 2>&1 &
+    --virtual-monitor=1280x800 --virtual-monitor=1280x800 >"$HOME/shell.log" 2>&1 &
 shellpid=$!
 cleanup() {
     if [ "$?" -ne 0 ]; then tail -n 40 "$HOME/shell.log"; fi

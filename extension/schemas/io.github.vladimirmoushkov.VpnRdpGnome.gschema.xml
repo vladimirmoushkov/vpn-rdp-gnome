@@ -21,6 +21,7 @@
     <key name="resume-vpn" type="b"><default>true</default></key>
     <key name="review-certificate" type="b"><default>false</default></key>
     <key name="fullscreen" type="b"><default>true</default></key>
+    <key name="fullscreen-monitor" type="i"><default>-1</default><range min="-1" max="255"/></key>
     <key name="window-percent" type="u"><default>85</default><range min="50" max="90"/></key>
     <key name="multimon" type="b"><default>false</default></key>
     <key name="clipboard" type="b"><default>false</default></key>
