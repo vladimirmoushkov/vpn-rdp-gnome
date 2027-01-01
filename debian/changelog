@@ -1,4 +1,19 @@
-vpn-rdp-gnome (0.11.1~ubuntu26.10) UNRELEASED; urgency=medium
+vpn-rdp-gnome (0.11.2~ubuntu26.10) UNRELEASED; urgency=medium
+
+  * Store per-desktop Windows passwords in GNOME Keyring per OpenVPN
+    profile and Windows account, pass classic credentials to FreeRDP on
+    standard input, and keep Entra desktops free of password prompts.
+  * Derive desktop tab labels from hostnames or VPN addresses, migrate
+    old desktop names, and keep the selected tab mirrored into the
+    original settings keys.
+  * Show every desktop with its state in the top-bar Connect VPN submenu
+    and add Connect VPN + RDP (all) for opening all configured desktops.
+  * Reconcile renamed desktop IDs with an active VPN session and harden
+    certificate review for FreeRDP SDL releases.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Fri, 01 Jan 2027 23:30:00 +0200
+
+vpn-rdp-gnome (0.11.1~ubuntu26.10) stonking; urgency=medium
 
   * Accept renewed Entra device certificates that keep the approved
     device identity and issuer instead of prompting for every new key.

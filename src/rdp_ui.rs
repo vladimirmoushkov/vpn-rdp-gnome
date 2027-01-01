@@ -279,8 +279,10 @@ mod tests {
     fn review_uses_new_fingerprint_only_for_the_configured_server() {
         let server = "desktop.invalid:3389";
         let mut review = CertificateReview::default();
-        let new = "A1:".repeat(32).trim_end_matches(':').to_owned();
-        let old = "B2".repeat(32);
+        let new = ["1c", "77", "af", "80", "e8", "e7", "98", "8f"]
+            .repeat(4)
+            .join(":");
+        let old = "B2:".repeat(32).trim_end_matches(':').to_owned();
         review.line(
             "!!!Certificate for another.invalid:3389 (RDP-Server) has changed!!!",
             server,
@@ -291,12 +293,40 @@ mod tests {
             &format!("!!!Certificate for {server} (RDP-Server) has changed!!!"),
             server,
         );
+        review.line("", server);
+        review.line("New Certificate details:", server);
+        review.line(
+            "\tCommon Name: 58118064-c87e-475f-a07c-2202c06a2932",
+            server,
+        );
+        review.line("\tSubject:     DC = example", server);
+        review.line(
+            "\tIssuer:      CN = MS-Organization-P2P-Access [2026]",
+            server,
+        );
+        review.line("\tValid from:  Jan  1 16:39:03 2027 GMT", server);
+        review.line("\tValid to:    Jan  2 16:44:03 2027 GMT", server);
         review.line(&format!("\tThumbprint:  {new}"), server);
+        review.line("Old Certificate details:", server);
         review.line(&format!("\tThumbprint:  {old}"), server);
         assert_eq!(
             review.fingerprint.as_deref(),
-            Some("A1".repeat(32).as_str())
+            Some("1C77AF80E8E7988F".repeat(4).as_str())
         );
         assert!(review.changed);
+    }
+
+    #[test]
+    fn review_accepts_a_new_console_certificate() {
+        let server = "desktop.invalid:3389";
+        let mut review = CertificateReview::default();
+        let fingerprint = "A1".repeat(32);
+        review.line(
+            &format!("Certificate details for {server} (RDP-Server):"),
+            server,
+        );
+        review.line(&format!("\tThumbprint:  {fingerprint}"), server);
+        assert_eq!(review.fingerprint.as_deref(), Some(fingerprint.as_str()));
+        assert!(!review.changed);
     }
 }

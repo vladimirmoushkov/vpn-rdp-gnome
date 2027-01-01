@@ -7,8 +7,8 @@ import {addSharingPage} from './sharing-page.js';
 import {showChecks} from './diagnostics.js';
 import {changeProfile, draftGuard, profileNameIssue, profileNames} from './profiles.js';
 import {closeDesktopById, configFrom, connectionIssue, desktopAddress, desktopConfigFrom,
-    desktopMonitor, machineIdFor, request, sessionView, sharingSummary, shellName,
-    showDesktopById, watchSession} from './connection.js';
+    desktopMonitor, machineIdFor, machinesFrom, rdpDesktopIdentity, request, selectedMachineFrom,
+    sessionView, sharingSummary, shellName, showDesktopById, watchSession} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -66,30 +66,7 @@ function runHostsCommand(argv) {
 }
 
 function machineRecords(settings) {
-    const raw = settings.get_value('desktop-machines')?.deepUnpack?.() ?? [];
-    if (raw.length > 0)
-        return raw.map(([name, values]) => {
-            const field = (key, fallback) => (values[key] ? values[key].unpack() : fallback);
-            return {
-                name,
-                host: field('host', ''),
-                desktopIp: field('desktop-ip', ''),
-                addressSaved: field('address-saved', false),
-                port: field('port', 3389),
-                rdpUser: field('rdp-user', ''),
-                auth: field('auth', 'classic'),
-            };
-        });
-    const {host, ip} = desktopAddress(settings);
-    return [{
-        name: settings.get_string('desktop-machine').trim() || 'Remote Desktop',
-        host,
-        desktopIp: ip,
-        addressSaved: settings.get_boolean('address-saved'),
-        port: settings.get_uint('port'),
-        rdpUser: settings.get_string('rdp-user').trim(),
-        auth: settings.get_string('auth'),
-    }];
+    return machinesFrom(settings);
 }
 
 function machineVariant(machine) {
@@ -105,7 +82,7 @@ function machineVariant(machine) {
 
 // One profile holds up to four Windows desktops. The selected desktop stays
 // mirrored into the original GSettings keys for Home, the service and upgrades.
-function desktopMachinesGroup(page, settings, onPending) {
+function desktopMachinesGroup(page, settings, window, binary, onPending, onCredentialsChanged) {
     const group = new Adw.PreferencesGroup({title: 'Remote desktops',
         description: 'Add up to four Windows desktops for this OpenVPN profile. Each tab keeps its own address and Windows sign-in.'});
     page.add(group);
@@ -126,12 +103,18 @@ function desktopMachinesGroup(page, settings, onPending) {
     const authListeners = new Set();
     const emitAuth = () => { for (const callback of authListeners) callback(); };
     const dirty = () => [...pages.values()].some(item => item.dirty());
+    const credentialsPending = () => [...pages.values()].some(item => item.credentialPending?.());
     const emitPending = () => onPending(applying || dirty());
-    const emitChanged = () => { emitPending(); emitAuth(); };
+    const emitCredentialChanged = () => onCredentialsChanged?.(credentialsPending());
+    const emitChanged = () => { emitPending(); emitAuth(); emitCredentialChanged(); };
 
     function selectedName() {
         const name = settings.get_string('desktop-machine').trim();
-        return machines.some(machine => machine.name === name) ? name : machines[0]?.name ?? 'Remote Desktop';
+        if (machines.some(machine => machine.name === name || machine.storedName === name)) {
+            const match = machines.find(machine => machine.name === name || machine.storedName === name);
+            return match.name;
+        }
+        return machines[0]?.name ?? 'New desktop';
     }
 
     function persist(machinesToSave, name) {
@@ -157,13 +140,145 @@ function desktopMachinesGroup(page, settings, onPending) {
     }
 
     function replaceMachine(machine, oldName = machine.name) {
+        const storedSelected = settings.get_string('desktop-machine').trim();
+        const selectedBefore = selectedMachineFrom(settings, machines)?.name;
+        const follows = storedSelected === '' || selectedBefore === oldName;
         const index = machines.findIndex(item => item.name === oldName);
         if (index >= 0) machines[index] = machine;
         else machines.push(machine);
+        const selected = follows ? machine.name :
+            (machines.some(item => item.name === storedSelected || item.storedName === storedSelected) ?
+                (machines.find(item => item.name === storedSelected || item.storedName === storedSelected).name) :
+                machines[0]?.name ?? machine.name);
         syncing = true;
-        persist(machines, machine.name);
-        mirror(machine);
+        persist(machines, selected);
+        if (follows) mirror(machine);
         syncing = false;
+    }
+
+    function uniqueMachineName(base, excludeName) {
+        let name = base;
+        let serial = 2;
+        while (machines.some(machine => machine.name !== excludeName && machine.name === name))
+            name = `${base} ${serial++}`;
+        return name;
+    }
+
+    function attachRdpCredential(item, desktopGroup) {
+        const row = new Adw.PasswordEntryRow({title: 'Windows password'});
+        const status = new Adw.ActionRow({title: 'Windows password in Keyring', use_markup: false});
+        const save = button('Save', () => update(true));
+        const forget = button('Remove', () => update(false));
+        status.add_suffix(save);
+        status.add_suffix(forget);
+        desktopGroup.add(row);
+        desktopGroup.add(status);
+        let saved = false;
+        let working = false;
+        let revision = 0;
+        let timer = 0;
+
+        function identity() {
+            const profile = settings.get_string('profile');
+            const desktop = rdpDesktopIdentity(item.machine);
+            const user = item.machine.rdpUser.trim();
+            if (!profile.startsWith('/') || !desktop || !user) return null;
+            return ['--profile', profile, '--desktop', desktop, `--user=${user}`];
+        }
+
+        function updateButtons() {
+            save.sensitive = !working && Boolean(identity()) && row.get_text().length > 0;
+            forget.sensitive = !working && saved;
+            emitCredentialChanged();
+        }
+
+        function showStatus() {
+            status.remove_css_class('error');
+            status.subtitle = saved ? 'Saved for this desktop and Windows account.' :
+                'No password saved for this desktop and Windows account.';
+            updateButtons();
+        }
+
+        function cancelLookup() {
+            revision++;
+            if (timer) GLib.source_remove(timer);
+            timer = 0;
+        }
+
+        async function lookup(args, version, keepError = false) {
+            if (!args) return;
+            try {
+                const result = await runHelper([binary, 'keyring', 'status', ...args, '--kind', 'rdp-password']);
+                if (version !== revision) return;
+                saved = result === 'saved';
+                if (keepError) updateButtons();
+                else showStatus();
+            } catch (error) {
+                if (version !== revision || keepError) return;
+                status.add_css_class('error');
+                status.subtitle = error.message || 'GNOME Keyring is unavailable.';
+            }
+        }
+
+        function refresh(immediate = false) {
+            cancelLookup();
+            saved = false;
+            status.remove_css_class('error');
+            const visible = item.auth.selected !== 1;
+            row.visible = status.visible = visible;
+            updateButtons();
+            if (!visible) return;
+            const args = identity();
+            if (!args) {
+                status.subtitle = 'Save the desktop address and Windows username first.';
+                return;
+            }
+            status.subtitle = 'Checking GNOME Keyring…';
+            if (working) return;
+            const run = () => {
+                timer = 0;
+                lookup(args, revision);
+                return GLib.SOURCE_REMOVE;
+            };
+            if (immediate) run();
+            else timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, run);
+        }
+
+        async function update(store) {
+            const args = identity();
+            if (!args || working) return;
+            cancelLookup();
+            const version = revision;
+            working = true;
+            updateButtons();
+            status.remove_css_class('error');
+            status.subtitle = 'Contacting GNOME Keyring…';
+            const action = store ? 'store' : 'forget';
+            args.push('--kind', 'rdp-password');
+            const value = store ? row.get_text() : null;
+            row.set_text('');
+            try {
+                await runHelper([binary, 'keyring', action, ...args], value);
+                if (version !== revision) return;
+                saved = store;
+                showStatus();
+            } catch (error) {
+                if (version !== revision) return;
+                status.add_css_class('error');
+                status.subtitle = error.message || 'Could not update GNOME Keyring.';
+                lookup(identity(), version, true);
+            } finally {
+                working = false;
+                if (version === revision) updateButtons();
+                else refresh();
+            }
+        }
+
+        row.connect('changed', updateButtons);
+        item.rdpRefresh = refresh;
+        item.rdpDestroy = cancelLookup;
+        item.credentialPending = () => item.auth.selected !== 1 && (working || row.text.length > 0);
+        refresh(true);
     }
 
     function buildPage(machine) {
@@ -175,7 +290,6 @@ function desktopMachinesGroup(page, settings, onPending) {
         };
         const address = new Adw.PreferencesGroup({title: 'Desktop address',
             description: 'Enter the hostname, the VPN IP, or both. Microsoft Entra requires the hostname. Saving both also updates /etc/hosts.'});
-        item.nameRow = new Adw.EntryRow({title: 'Desktop name', text: machine.name});
         item.hostRow = new Adw.EntryRow({title: 'Desktop hostname', text: machine.host});
         item.ipRow = new Adw.EntryRow({title: 'Desktop IP address', text: machine.desktopIp});
         const saveRow = new Adw.ActionRow({title: 'Apply desktop address'});
@@ -184,7 +298,6 @@ function desktopMachinesGroup(page, settings, onPending) {
         save.add_css_class('suggested-action');
         saveRow.add_suffix(revert);
         saveRow.add_suffix(save);
-        address.add(item.nameRow);
         address.add(item.hostRow);
         address.add(item.ipRow);
         address.add(saveRow);
@@ -198,6 +311,7 @@ function desktopMachinesGroup(page, settings, onPending) {
         desktop.add(item.port);
         desktop.add(item.auth);
         desktop.add(item.user);
+        attachRdpCredential(item, desktop);
         const removeGroup = new Adw.PreferencesGroup();
         const removeRow = new Adw.ActionRow({title: 'Remove desktop'});
         const removeButton = button('Remove desktop', () => removeMachine(item));
@@ -211,12 +325,16 @@ function desktopMachinesGroup(page, settings, onPending) {
         item.saveSubtitle = text => { saveRow.subtitle = text; };
         item.dirty = () => {
             const authEntra = item.auth.selected === 1;
-            return item.nameRow.text.trim() !== item.saved.name ||
-                item.hostRow.text.trim() !== item.saved.host ||
+            return item.hostRow.text.trim() !== item.saved.host ||
                 item.ipRow.text.trim() !== item.saved.desktopIp ||
                 Math.round(item.port.value) !== item.saved.port ||
                 authEntra !== (item.saved.auth === 'entra') ||
                 item.user.text !== item.saved.rdpUser;
+        };
+        const updateTab = () => {
+            if (syncing) return;
+            item.tab.label = item.hostRow.text.trim().toLowerCase() ||
+                item.ipRow.text.trim() || item.machine.name;
         };
         item.updateButtons = () => {
             const changedNow = item.dirty();
@@ -228,30 +346,31 @@ function desktopMachinesGroup(page, settings, onPending) {
             emitChanged();
         };
         item.updateButtons();
-        item.nameRow.connect('changed', () => {
-            item.tab.label = item.nameRow.text.trim() || machine.name;
-            item.updateButtons();
-        });
-        item.hostRow.connect('changed', item.updateButtons);
-        item.ipRow.connect('changed', item.updateButtons);
+        item.hostRow.connect('changed', () => { updateTab(); item.updateButtons(); });
+        item.ipRow.connect('changed', () => { updateTab(); item.updateButtons(); });
         item.user.connect('changed', () => {
             if (syncing) return;
             const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
             replaceMachine({...current, rdpUser: item.user.text});
+            item.machine = machines.find(value => value.name === current.name) ?? item.machine;
             item.saved = {...machines.find(value => value.name === item.machine.name)};
             item.updateButtons();
+            item.rdpRefresh?.();
         });
         item.port.connect('notify::value', () => {
             if (syncing) return;
             const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
             replaceMachine({...current, port: Math.round(item.port.value)});
+            item.machine = machines.find(value => value.name === current.name) ?? item.machine;
             item.saved = {...machines.find(value => value.name === item.machine.name)};
         });
         item.auth.connect('notify::selected', () => {
             if (syncing) return;
             const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
             replaceMachine({...current, auth: item.auth.selected === 1 ? 'entra' : 'classic'});
+            item.machine = machines.find(value => value.name === current.name) ?? item.machine;
             item.saved = {...machines.find(value => value.name === item.machine.name)};
+            item.rdpRefresh?.();
             emitAuth();
         });
         pages.set(machine.name, item);
@@ -261,33 +380,25 @@ function desktopMachinesGroup(page, settings, onPending) {
 
     function reload(item) {
         const saved = machines.find(value => value.name === item.machine.name) ?? item.machine;
+        item.machine = saved;
         item.saved = {...saved};
+        const wasSyncing = syncing;
         syncing = true;
-        item.nameRow.text = saved.name;
         item.hostRow.text = saved.host;
         item.ipRow.text = saved.desktopIp;
         item.port.value = saved.port;
         item.auth.selected = saved.auth === 'entra' ? 1 : 0;
         item.user.text = saved.rdpUser;
         item.tab.label = saved.name;
-        syncing = false;
+        syncing = wasSyncing;
         item.updateButtons();
+        item.rdpRefresh?.();
     }
 
     async function apply(item) {
         const original = settings.get_string('connection-name');
-        const name = item.nameRow.text.trim().normalize();
         const hostValue = item.hostRow.text.trim().replace(/\.$/, '').toLowerCase();
         const ip = item.ipRow.text.trim();
-        const duplicate = machines.some(machine => machine.name !== item.machine.name && machine.name === name);
-        if (!name) {
-            item.saveSubtitle('Enter a desktop name in the name field.');
-            return;
-        }
-        if (duplicate) {
-            item.saveSubtitle('Use a unique desktop name for this tab.');
-            return;
-        }
         if (!hostValue && !ip) {
             item.saveSubtitle('Enter a desktop hostname or IP address.');
             return;
@@ -319,14 +430,14 @@ function desktopMachinesGroup(page, settings, onPending) {
             }
             if (settings.get_string('connection-name') !== original)
                 throw new Error('The active profile changed while saving the address.');
-            if (settings.get_string('desktop-machine') !== item.machine.name)
-                throw new Error(`The selected desktop changed while saving the address. ${settings.get_string('desktop-machine')} != ${item.machine.name}`);
-            const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
+            const oldName = item.machine.name;
+            const current = machines.find(value => value.name === oldName) ?? item.machine;
+            const name = uniqueMachineName(hostValue || parsed.to_string(), oldName);
             replaceMachine({...current, name, host: hostValue,
-                desktopIp: parsed ? parsed.to_string() : '', addressSaved: true}, current.name);
+                desktopIp: parsed ? parsed.to_string() : '', addressSaved: true}, oldName);
             const saved = machines.find(value => value.name === name);
-            if (saved && saved.name !== item.machine.name) {
-                pages.delete(item.machine.name);
+            if (saved && saved.name !== oldName) {
+                pages.delete(oldName);
                 pages.set(name, item);
             }
             item.machine = saved;
@@ -343,10 +454,11 @@ function desktopMachinesGroup(page, settings, onPending) {
 
     function addMachine() {
         if (machines.length >= 4 || applying) return;
-        let serial = machines.length + 1;
+        let serial = 1;
         let name;
-        do { name = `Remote Desktop ${serial++}`; } while (machines.some(machine => machine.name === name));
-        const machine = {name, host: '', desktopIp: '', addressSaved: false,
+        do { name = serial === 1 ? 'New desktop' : `New desktop ${serial}`; serial++; }
+        while (machines.some(machine => machine.name === name));
+        const machine = {storedName: name, name, host: '', desktopIp: '', addressSaved: false,
             port: 3389, rdpUser: '', auth: 'classic'};
         machines.push(machine);
         syncing = true;
@@ -354,8 +466,11 @@ function desktopMachinesGroup(page, settings, onPending) {
         mirror(machine);
         syncing = false;
         add.sensitive = machines.length < 4;
+        const wasSyncing = syncing;
+        syncing = true;
         const item = buildPage(machine);
         notebook.set_current_page(notebook.get_n_pages() - 1);
+        syncing = wasSyncing;
         item.hostRow.grab_focus();
         emitChanged();
     }
@@ -363,31 +478,66 @@ function desktopMachinesGroup(page, settings, onPending) {
     function removeMachine(item) {
         if (machines.length <= 1 || applying) return;
         const index = machines.findIndex(value => value.name === item.machine.name);
+        if (index < 0) return;
+        const selectedBefore = settings.get_string('desktop-machine').trim();
+        const removingSelected = selectedBefore === item.machine.name || selectedBefore === item.machine.storedName;
         machines.splice(index, 1);
-        const fallback = machines[Math.min(index, machines.length - 1)];
+        const fallback = removingSelected ? machines[Math.min(index, machines.length - 1)] :
+            (machines.find(machine => machine.name === selectedBefore || machine.storedName === selectedBefore) ??
+                machines[Math.min(index, machines.length - 1)]);
         syncing = true;
         persist(machines, fallback.name);
         mirror(fallback);
         syncing = false;
+        const wasSyncing = syncing;
+        syncing = true;
         const pageIndex = notebook.page_num(item.box);
-        notebook.remove_page(pageIndex);
+        if (pageIndex >= 0) notebook.remove_page(pageIndex);
         pages.delete(item.machine.name);
+        item.rdpDestroy?.();
         for (const saved of [...machines]) reload(pages.get(saved.name));
-        const next = [...pages.values()].find(value => value.machine.name === fallback.name);
-        notebook.set_current_page(notebook.page_num(next.box));
+        const next = pages.get(fallback.name);
+        if (next) notebook.set_current_page(notebook.page_num(next.box));
+        syncing = wasSyncing;
         add.sensitive = true;
         emitChanged();
+    }
+
+    function migrateRecords(records) {
+        const raw = settings.get_value('desktop-machines')?.deepUnpack?.() ?? [];
+        const storedSelected = settings.get_string('desktop-machine').trim();
+        const selected = selectedMachineFrom(settings, records);
+        if (raw.length === 0) {
+            if (selected && storedSelected !== '' && storedSelected !== selected.name) {
+                const edit = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
+                edit.delay();
+                edit.set_string('desktop-machine', selected.name);
+                edit.apply();
+            }
+            return;
+        }
+        const rawChanged = raw.length !== records.length ||
+            raw.some(([oldName], index) => records[index]?.name !== oldName);
+        const selectedNeedsRename = selected && storedSelected !== '' &&
+            storedSelected !== selected.name && raw.some(([oldName]) => oldName === storedSelected);
+        if (!rawChanged && !selectedNeedsRename) return;
+        syncing = true;
+        persist(records, selected?.name ?? records[0]?.name ?? 'New desktop');
+        syncing = false;
     }
 
     function loadAll() {
         if (syncing) return;
         const records = machineRecords(settings);
-        const name = settings.get_string('desktop-machine').trim();
+        migrateRecords(records);
         machines = records;
+        syncing = true;
         for (const [oldName, item] of [...pages]) {
             if (!records.some(machine => machine.name === item.machine.name)) {
-                pages.delete(item.machine.name);
-                continue;
+                const pageIndex = notebook.page_num(item.box);
+                if (pageIndex >= 0) notebook.remove_page(pageIndex);
+                item.rdpDestroy?.();
+                pages.delete(oldName);
             }
         }
         // Only the selected desktop mirrors into the original keys; refresh
@@ -401,17 +551,17 @@ function desktopMachinesGroup(page, settings, onPending) {
                 reload(item);
             }
         }
-        const selected = records.some(machine => machine.name === name) ? name : records[0]?.name;
+        const selected = selectedMachineFrom(settings, records)?.name ?? records[0]?.name;
         const selectedPage = selected ? pages.get(selected) : null;
         if (selectedPage) {
             const pageIndex = notebook.page_num(selectedPage.box);
             if (notebook.get_current_page() !== pageIndex) notebook.set_current_page(pageIndex);
         }
+        syncing = false;
         add.sensitive = records.length < 4 && !applying;
         emitChanged();
     }
 
-    const initial = selectedName();
     notebook.connect('switch-page', (_, pageWidget, index) => {
         if (syncing) return;
         const item = [...pages.values()].find(value => notebook.page_num(value.box) === index);
@@ -424,28 +574,30 @@ function desktopMachinesGroup(page, settings, onPending) {
         emitAuth();
         emitPending();
     });
+    migrateRecords(machines);
     syncing = true;
-    settings.set_string('desktop-machine', initial);
-    syncing = false;
+    settings.set_string('desktop-machine', selectedName());
     for (const machine of machines) buildPage(machine);
-    const selectedPage = pages.get(initial);
+    const selectedPage = pages.get(selectedName());
     if (selectedPage) notebook.set_current_page(notebook.page_num(selectedPage.box));
+    syncing = false;
     add.sensitive = machines.length < 4;
     emitAuth();
     emitPending();
     const changedKeys = ['desktop-machines', 'desktop-machine', 'connection-name',
-        'host', 'desktop-ip', 'address-saved', 'port', 'rdp-user', 'auth', 'routes'];
+        'profile', 'host', 'desktop-ip', 'address-saved', 'port', 'rdp-user', 'auth', 'routes'];
     for (const key of changedKeys) settings.connect(`changed::${key}`, loadAll);
 
     return {
         currentEntra() {
-            const item = [...pages.values()].find(value =>
-                value.machine.name === (settings.get_string('desktop-machine').trim() || selectedName()));
+            const selected = selectedMachineFrom(settings, machines)?.name ?? selectedName();
+            const item = [...pages.values()].find(value => value.machine.name === selected);
             return item?.auth.selected === 1;
         },
         onAuthChanged(callback) {
             authListeners.add(callback);
         },
+        credentialPending: credentialsPending,
     };
 }
 
@@ -696,7 +848,7 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
         const issue = canLaunch ? launchIssue(method, config) : '';
         const drafts = addressPending ? 'Save or revert the desktop address first.' :
             subnetPending ? 'Apply or revert the VPN subnet first.' :
-            credentials.some(check => check()) ? 'Save or clear the pending VPN credentials first.' : '';
+            credentials.some(check => check()) ? 'Save or clear the pending credentials first.' : '';
         guard(Boolean(drafts));
         blockProfiles(drafts);
         const pending = addressPending || (subnetPending && !connected);
@@ -1050,9 +1202,13 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
         {kind: 'totp-seed', algorithm, period}, pendingChanged);
 
     window.add(desktop);
-    actions = connectionGroup(home, vpn, desktop, settings, window, [passwordPending, seedPending], binary);
+    const credentials = [passwordPending, seedPending];
+    actions = connectionGroup(home, vpn, desktop, settings, window, credentials, binary);
     vpnRoutingGroup(vpn, settings, window, binary, actions.subnetChanged);
-    const machines = desktopMachinesGroup(desktop, settings, actions.addressChanged);
+    const machines = desktopMachinesGroup(desktop, settings, window, binary,
+        actions.addressChanged, () => actions.updateActions());
+    credentials.push(machines.credentialPending);
+    actions.updateActions();
     const entourage = new Adw.PreferencesGroup({title: 'Microsoft Entra'});
     desktop.add(entourage);
     const reuse = toggle(entourage, settings, 'reuse-entra-session', 'Reuse Microsoft sign-in',

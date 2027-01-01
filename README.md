@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.11.1-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.11.2-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.11.1
+  --source-ref refs/tags/v0.11.2
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.11.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.11.2-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.11.1-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.11.2-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.11.1.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.11.2.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -62,13 +62,15 @@ New profiles start with sharing off. Duplicate profiles retain audio playback pr
 1. On **Home**, choose **Set up VPN**. Select the original `.ovpn` file and enter the VPN username. Leave **Ask every time** selected if you use NetworkManager and a separate authenticator.
 2. On **Remote Desktop**, enter the desktop hostname, its VPN IP, or both. Select **Save**. Microsoft Entra requires the registered hostname. The app routes to the IP you enter, or resolves the hostname before connecting if the IP field is blank. Saving both fields updates that hostname in `/etc/hosts` through GNOME's administrator prompt. A mapping that already matches saves without another prompt.
 3. Choose **Classic Windows** or **Microsoft Entra**, enter your username or email and check the port. Choose your display mode and review the **Sharing** tab before connecting.
-4. On **Home** or in the top-bar menu, choose **Connect VPN + RDP**. If the VPN is already up, choose **Connect RDP**. Choose **Connect VPN** for VPN access alone. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
+4. On **Home** or in the top-bar menu, choose **Connect VPN + RDP (all)** to open every configured desktop, or open the **Connect VPN** submenu to choose one desktop or connect the VPN alone. If the VPN is already up, choose **Connect RDP**. For Entra, finish sign-in in your browser when Microsoft asks and let the browser return control to FreeRDP.
 
-**Home** and the top-bar menu show the VPN duration and desktop state separately. With the Shell extension enabled, **Show desktop** brings the existing window forward, including from another workspace, without signing in again. The menu also lets you toggle full screen. **Disconnect RDP** keeps the VPN connected. **Disconnect VPN** asks for confirmation if it would also close a desktop or interrupt its sign-in.
+**Home** and the top-bar menu show the VPN duration and desktop state separately. With the Shell extension enabled, **Show desktop** brings the existing window forward, including from another workspace, without signing in again. The top-bar menu's **Connect VPN** submenu lists every desktop and its state, with **Connect VPN + RDP (all)** above it for opening all configured desktops together. The menu also lets you toggle full screen. **Disconnect RDP** keeps the VPN connected. **Disconnect VPN** asks for confirmation if it would also close a desktop or interrupt its sign-in.
 
 ### Multiple machines
 
-Each **Remote Desktop** tab is one Windows PC. Choose **Add desktop** to add up to four tabs; every tab keeps its own name, hostname/IP address, RDP port, Windows username and sign-in method. Use **Apply desktop address** to save a tab's address. Connecting the VPN routes every configured desktop in the machine group — all tabs of profiles that use the same OpenVPN file. After the VPN is up, the top-bar menu lists the other desktops with **Connect RDP · name**. Up to four desktops can stay open at once; **Disconnect RDP** closes the selected desktop while the VPN keeps all other sessions running. Profiles on a different OpenVPN file still require a VPN reconnect before switching.
+Each **Remote Desktop** tab is one Windows PC. Choose **Add desktop** to add up to four tabs. Tabs are labelled from their saved hostname, or from the VPN IP address when there is no hostname; there is no separate desktop name to maintain. Each tab keeps its own hostname/IP address, RDP port, Windows username, sign-in method and Windows password. Use **Apply desktop address** to save a tab's address. Connecting the VPN routes every configured desktop in the machine group — all tabs of profiles that use the same OpenVPN file. Up to four desktops can stay open at once; **Disconnect RDP** closes the selected desktop while the VPN keeps all other sessions running. Profiles on a different OpenVPN file still require a VPN reconnect before switching.
+
+Classic Windows desktops can save a Windows password in GNOME Keyring per desktop, OpenVPN profile and Windows account. The password is passed to FreeRDP on standard input and is never placed on the command line or written to logs. Microsoft Entra desktops do not ask for or use a saved Windows password; Microsoft sign-in provides the credential.
 
 ### Desktop preview
 

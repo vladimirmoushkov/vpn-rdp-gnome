@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -54,6 +54,8 @@ struct Settings {
     resume_vpn: bool,
     #[serde(default)]
     machines: Vec<MachineTarget>,
+    #[serde(default)]
+    desktops: Vec<DesktopSettings>,
     #[serde(flatten)]
     desktop: DesktopSettings,
 }
@@ -842,6 +844,46 @@ mod target_tests {
         assert!(intent.desktop_cancelled());
         assert_eq!(manager.get_status().0, "disconnecting");
     }
+
+    #[test]
+    fn windows_password_identity_follows_the_hostname_and_falls_back_to_the_ip() {
+        let mut settings = vpn_settings().desktop;
+        assert_eq!(desktop_identity(&settings), "desktop.example.invalid");
+        settings.host = " AW-36152.Example.Invalid ".into();
+        assert_eq!(desktop_identity(&settings), "aw-36152.example.invalid");
+        settings.host.clear();
+        settings.desktop_ip = Some("fd00::42".parse().unwrap());
+        assert_eq!(desktop_identity(&settings), "fd00::42");
+    }
+
+    #[test]
+    fn all_configured_desktops_can_be_requested_over_one_vpn() {
+        let (manager, receiver, _) = connected_manager();
+        let mut first = vpn_config();
+        first["connectionName"] = json!("Default · aw-36152");
+        first["host"] = json!("aw-36152.example.invalid");
+        first["desktopIp"] = json!("10.20.30.40");
+        let mut second = vpn_config();
+        second["connectionName"] = json!("Default · aw-62639");
+        second["host"] = json!("aw-62639.example.invalid");
+        second["desktopIp"] = json!("10.20.30.41");
+        let mut config = vpn_config();
+        config["connectionName"] = json!("Default · aw-36152");
+        config["desktops"] = json!([first, second]);
+        manager.open_all_desktops(&config.to_string()).unwrap();
+        let names: Vec<String> = receiver
+            .try_iter()
+            .map(|request| match request.config {
+                DesktopConfig::Current(settings) => settings.machine_id(),
+                DesktopConfig::Session(_) => "session".into(),
+            })
+            .collect();
+        assert_eq!(names, ["Default · aw-36152", "Default · aw-62639"]);
+        let desktops: serde_json::Value = serde_json::from_str(&manager.get_desktops()).unwrap();
+        assert_eq!(desktops.as_object().unwrap().len(), 2);
+        assert!(desktops["Default · aw-36152"]["state"] == "opening");
+        assert!(desktops["Default · aw-62639"]["state"] == "opening");
+    }
 }
 
 #[derive(Default)]
@@ -999,6 +1041,7 @@ impl DesktopConfig {
 enum StartMode {
     Vpn,
     Desktop,
+    AllDesktops,
     Login,
 }
 
@@ -1093,6 +1136,42 @@ impl Manager {
 
     fn connect_and_open_desktop(&self, config: &str) -> zbus::fdo::Result<()> {
         self.start(config, StartMode::Desktop)
+    }
+
+    fn connect_and_open_all_desktops(&self, config: &str) -> zbus::fdo::Result<()> {
+        self.start(config, StartMode::AllDesktops)
+    }
+
+    fn open_all_desktops(&self, config: &str) -> zbus::fdo::Result<()> {
+        let settings: Settings = serde_json::from_str(config)
+            .map_err(|_| zbus::fdo::Error::InvalidArgs("Invalid Remote Desktop settings".into()))?;
+        let desktops = if settings.desktops.is_empty() {
+            vec![settings.desktop]
+        } else {
+            settings.desktops
+        };
+        let mut valid = Vec::new();
+        for desktop in desktops {
+            if desktop.host.trim().is_empty() && desktop.desktop_ip.is_none() {
+                continue;
+            }
+            desktop.validate().map_err(dbus_error)?;
+            desktop.validate_sign_in().map_err(dbus_error)?;
+            valid.push(desktop);
+        }
+        let mut queued = 0;
+        for desktop in valid {
+            match self.request_desktop(DesktopConfig::Current(desktop)) {
+                Ok(()) => queued += 1,
+                Err(error) if error.to_string().contains("already opening or open") => {}
+                Err(error) => {
+                    if queued == 0 {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn connect_on_login(&self, config: &str) -> zbus::fdo::Result<()> {
@@ -1647,6 +1726,7 @@ enum DesktopStage {
 struct DesktopOptions {
     settings: DesktopSettings,
     identity: String,
+    profile: PathBuf,
     reuse_entra_session: bool,
     entra_socket: Option<PathBuf>,
     cancel: Arc<Mutex<bool>>,
@@ -1654,7 +1734,12 @@ struct DesktopOptions {
 }
 
 impl DesktopOptions {
-    fn new(settings: DesktopSettings, identity: String, intent: &VpnIntent) -> Self {
+    fn new(
+        settings: DesktopSettings,
+        identity: String,
+        profile: PathBuf,
+        intent: &VpnIntent,
+    ) -> Self {
         let reuse_entra_session =
             matches!(settings.auth, RdpAuth::Entra) && settings.reuse_entra_session;
         let entra_socket = reuse_entra_session
@@ -1663,6 +1748,7 @@ impl DesktopOptions {
         Self {
             settings,
             identity,
+            profile,
             reuse_entra_session,
             entra_socket,
             cancel: intent.cancel_desktop.clone(),
@@ -1869,8 +1955,9 @@ fn run_session(
     mode: StartMode,
 ) -> Result<()> {
     let login = mode == StartMode::Login;
-    let mut desktop_deadline =
-        (mode == StartMode::Desktop).then(|| Instant::now() + Duration::from_secs(120));
+    let auto_all = mode == StartMode::AllDesktops;
+    let mut desktop_deadline = matches!(mode, StartMode::Desktop | StartMode::AllDesktops)
+        .then(|| Instant::now() + Duration::from_secs(120));
     let target = if login {
         resolve_login_target(
             status,
@@ -1880,7 +1967,6 @@ fn run_session(
     } else {
         settings.desktop.resolve_target()?
     };
-    let machines = settings.machines();
     let destinations = settings.route_destinations(&target)?;
     let routes = vpn_routes(&destinations, subnet);
     let mut recovering = false;
@@ -1956,35 +2042,78 @@ fn run_session(
                 .take()
                 .is_some_and(|deadline| Instant::now() < deadline)
                 && !intent.sleeping.load(Ordering::SeqCst)
-                && !intent.woke.load(Ordering::SeqCst)
-                && {
-                    let id = settings.desktop.machine_id();
-                    intent.allow_desktop(&id);
-                    state.session.as_ref().is_some_and(|session| {
-                        session
-                            .request_desktop(DesktopConfig::Session(None))
-                            .is_ok()
-                    })
-                };
+                && !intent.woke.load(Ordering::SeqCst);
             if auto {
-                let id = settings.desktop.machine_id();
-                set_desktop_state(
-                    &mut state,
-                    &id,
-                    "opening",
-                    "VPN connected. Checking the route to Remote Desktop…",
-                    false,
-                    Some(0),
-                    Some(settings.desktop.display_target()),
-                    Some(settings.desktop.multimon),
-                );
+                let sender = state
+                    .session
+                    .as_ref()
+                    .map(|session| session.desktop_requests.clone());
+                if let Some(sender) = sender {
+                    let mut queued = 0usize;
+                    if auto_all && !settings.desktops.is_empty() {
+                        let mut seen = BTreeSet::new();
+                        for desktop in &settings.desktops {
+                            if queued >= MAX_DESKTOPS {
+                                break;
+                            }
+                            if desktop.host.trim().is_empty() && desktop.desktop_ip.is_none() {
+                                continue;
+                            }
+                            let id = desktop.machine_id();
+                            if !seen.insert(id.clone()) {
+                                continue;
+                            }
+                            intent.allow_desktop(&id);
+                            if sender
+                                .send(DesktopRequest {
+                                    requested: Instant::now(),
+                                    config: DesktopConfig::Current(desktop.clone()),
+                                })
+                                .is_ok()
+                            {
+                                set_desktop_state(
+                                    &mut state,
+                                    &id,
+                                    "opening",
+                                    "VPN connected. Checking the route to Remote Desktop…",
+                                    false,
+                                    Some(0),
+                                    Some(desktop.display_target()),
+                                    Some(desktop.multimon),
+                                );
+                                queued += 1;
+                            }
+                        }
+                    } else {
+                        let id = settings.desktop.machine_id();
+                        intent.allow_desktop(&id);
+                        if sender
+                            .send(DesktopRequest {
+                                requested: Instant::now(),
+                                config: DesktopConfig::Session(None),
+                            })
+                            .is_ok()
+                        {
+                            set_desktop_state(
+                                &mut state,
+                                &id,
+                                "opening",
+                                "VPN connected. Checking the route to Remote Desktop…",
+                                false,
+                                Some(0),
+                                Some(settings.desktop.display_target()),
+                                Some(settings.desktop.multimon),
+                            );
+                        }
+                    }
+                }
             }
         }
         let after_sleep = match watch_vpn(
+            &settings.profile,
             &settings.desktop,
             &target,
             &routes,
-            &machines,
             &vpn,
             status,
             &receiver,
@@ -2208,10 +2337,10 @@ enum WatchOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn watch_vpn(
+    profile: &std::path::Path,
     vpn_settings: &DesktopSettings,
     vpn_target: &DesktopTarget,
     routes: &[IpNet],
-    machines: &BTreeMap<String, MachineTarget>,
     vpn: &VpnTunnel,
     status: &Mutex<State>,
     receiver: &mpsc::Receiver<DesktopRequest>,
@@ -2378,10 +2507,6 @@ fn watch_vpn(
                         vpn.active(),
                         "The VPN changed. Connect RDP again when ready."
                     );
-                    ensure!(
-                        machines.contains_key(&id),
-                        "This machine is not part of the active VPN session. Reconnect the VPN to use it."
-                    );
                     let settings = config.settings(vpn_settings, intent);
                     settings.validate_sign_in()?;
                     let target = settings.target_on_tunnel(vpn_settings, vpn_target, routes)?;
@@ -2397,7 +2522,12 @@ fn watch_vpn(
                         endpoint,
                         &vpn.interface,
                         DesktopStage::Connect,
-                        DesktopOptions::new(settings, target.identity, intent),
+                        DesktopOptions::new(
+                            settings,
+                            target.identity,
+                            profile.to_path_buf(),
+                            intent,
+                        ),
                     )
                 })();
                 if let Some(client) =
@@ -2492,6 +2622,17 @@ fn desktop_start_message(auth: RdpAuth, stage: DesktopStage) -> &'static str {
     }
 }
 
+fn desktop_identity(settings: &DesktopSettings) -> String {
+    if settings.host.trim().is_empty() {
+        settings
+            .desktop_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_default()
+    } else {
+        settings.host.trim().to_ascii_lowercase()
+    }
+}
+
 fn open_desktop(
     target: SocketAddr,
     tunnel: &str,
@@ -2518,6 +2659,28 @@ fn open_desktop(
         certificate_mode,
         private_entra,
     )?;
+    let rdp_password = if matches!(settings.auth, RdpAuth::Classic) && !review_probe {
+        let desktop = desktop_identity(settings);
+        let user = settings.rdp_user.trim();
+        if desktop.is_empty() || user.is_empty() {
+            None
+        } else {
+            match keyring::rdp_password(&options.profile, &desktop, user) {
+                Ok(password) => password,
+                Err(error) => {
+                    eprintln!(
+                        "Could not read the saved Windows password from GNOME Keyring: {error:#}"
+                    );
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if rdp_password.is_some() {
+        command.arg("/from-stdin");
+    }
     let sdl_config = crate::rdp_ui::sdl_config(&mut command)?;
     settings.apply_display(&mut command);
     if !review_probe {
@@ -2551,7 +2714,7 @@ fn open_desktop(
         }
     }
     launch
-        .stdin(if review_probe {
+        .stdin(if review_probe || rdp_password.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -2578,7 +2741,11 @@ fn open_desktop(
         });
     });
     let stopped = Arc::new(AtomicBool::new(false));
-    if let Some(input) = child.stdin.take() {
+    if review_probe {
+        let input = child
+            .stdin
+            .take()
+            .context("Could not pass the certificate answer to FreeRDP")?;
         let worker_stopped = stopped.clone();
         let endpoint = crate::rdp_ui::CertificateEndpoint {
             host: options.identity.clone(),
@@ -2597,6 +2764,19 @@ fn open_desktop(
             );
         });
     } else {
+        if let Some(password) = rdp_password {
+            let mut input = child
+                .stdin
+                .take()
+                .context("Could not pass the saved Windows password to FreeRDP")?;
+            if let Err(error) = input
+                .write_all(password.as_bytes())
+                .and_then(|()| input.write_all(b"\n"))
+                .and_then(|()| input.flush())
+            {
+                eprintln!("Could not pass the saved Windows password to FreeRDP: {error}");
+            }
+        }
         std::thread::spawn(move || {
             crate::rdp_ui::monitor(output, |line| {
                 if let Some(event) = desktop_event(line) {
@@ -2665,6 +2845,9 @@ fn desktop_event(line: &str) -> Option<DesktopEvent> {
             Some(DesktopEvent::StartupFailed(DesktopFailure::BrowserPrompt))
         }
         "[freerdp:tls_verify_certificate] No certificate stored, automatically denying." => {
+            Some(DesktopEvent::CertificateDenied)
+        }
+        _ if line.ends_with("certificate not trusted, aborting.") => {
             Some(DesktopEvent::CertificateDenied)
         }
         _ if line.starts_with("[freerdp:gdi_init_ex] Local framebuffer format ") => {

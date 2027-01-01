@@ -30,13 +30,16 @@ impl Algorithm {
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Read a TOTP seed or saved VPN password from standard input and save it in GNOME Keyring.
+    /// Read a TOTP seed, VPN password or Windows password from standard input and save it in GNOME Keyring.
     Store {
         #[arg(long)]
         profile: PathBuf,
-        /// VPN username (required with --kind saved-password).
+        /// VPN or Windows username (required with --kind saved-password or rdp-password).
         #[arg(long)]
         user: Option<String>,
+        /// Desktop hostname or VPN address (required with --kind rdp-password).
+        #[arg(long)]
+        desktop: Option<String>,
         #[arg(long, value_enum, default_value_t = Algorithm::Sha1)]
         algorithm: Algorithm,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(10..=300))]
@@ -48,9 +51,12 @@ pub enum Action {
     Status {
         #[arg(long)]
         profile: PathBuf,
-        /// VPN username (required with --kind saved-password).
+        /// VPN or Windows username (required with --kind saved-password or rdp-password).
         #[arg(long)]
         user: Option<String>,
+        /// Desktop hostname or VPN address (required with --kind rdp-password).
+        #[arg(long)]
+        desktop: Option<String>,
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
@@ -58,9 +64,12 @@ pub enum Action {
     Forget {
         #[arg(long)]
         profile: PathBuf,
-        /// VPN username (required with --kind saved-password).
+        /// VPN or Windows username (required with --kind saved-password or rdp-password).
         #[arg(long)]
         user: Option<String>,
+        /// Desktop hostname or VPN address (required with --kind rdp-password).
+        #[arg(long)]
+        desktop: Option<String>,
         #[arg(long, value_enum, default_value_t = Kind::TotpSeed)]
         kind: Kind,
     },
@@ -81,6 +90,7 @@ pub enum Kind {
     #[value(skip)]
     SessionPassword,
     SavedPassword,
+    RdpPassword,
 }
 
 impl Kind {
@@ -90,6 +100,7 @@ impl Kind {
             Self::VpnPassword => "vpn-password",
             Self::SessionPassword => "vpn-session-password",
             Self::SavedPassword => "vpn-saved-password",
+            Self::RdpPassword => "rdp-password",
         }
     }
 }
@@ -99,10 +110,20 @@ pub fn run(action: Action) -> Result<()> {
         Action::Store {
             profile,
             user,
+            desktop,
             algorithm,
             period,
             kind,
         } => {
+            if matches!(kind, Kind::RdpPassword) {
+                let (desktop, user) = rdp_fields(desktop.as_deref(), user.as_deref())?;
+                let mut input = Zeroizing::new(String::new());
+                std::io::stdin().take(4097).read_to_string(&mut input)?;
+                let password = rdp_password_input(input)?;
+                remember_rdp_password(&profile, desktop, user, &password)?;
+                println!("Saved in GNOME Keyring");
+                return Ok(());
+            }
             if matches!(kind, Kind::SavedPassword) {
                 let user = password_user(user.as_deref())?;
                 let mut input = Zeroizing::new(String::new());
@@ -129,10 +150,14 @@ pub fn run(action: Action) -> Result<()> {
         Action::Status {
             profile,
             user,
+            desktop,
             kind,
         } => {
             let saved = if matches!(kind, Kind::SavedPassword) {
                 remembered_password(&profile, password_user(user.as_deref())?)?.is_some()
+            } else if matches!(kind, Kind::RdpPassword) {
+                let (desktop, user) = rdp_fields(desktop.as_deref(), user.as_deref())?;
+                rdp_password(&profile, desktop, user)?.is_some()
             } else {
                 value(&profile, kind)?.is_some()
             };
@@ -141,10 +166,14 @@ pub fn run(action: Action) -> Result<()> {
         Action::Forget {
             profile,
             user,
+            desktop,
             kind,
         } => {
             if matches!(kind, Kind::SavedPassword) {
                 forget_password_entry(&profile, password_user(user.as_deref())?, kind)?;
+            } else if matches!(kind, Kind::RdpPassword) {
+                let (desktop, user) = rdp_fields(desktop.as_deref(), user.as_deref())?;
+                forget_rdp_password(&profile, desktop, user)?;
             } else {
                 forget(&profile, kind)?;
             }
@@ -167,7 +196,17 @@ fn password_user(user: Option<&str>) -> Result<&str> {
     Ok(user)
 }
 
-fn password_input(mut input: Zeroizing<String>) -> Result<Zeroizing<String>> {
+fn rdp_fields<'a>(desktop: Option<&'a str>, user: Option<&'a str>) -> Result<(&'a str, &'a str)> {
+    let desktop = desktop.unwrap_or_default().trim();
+    let user = user.unwrap_or_default().trim();
+    ensure!(
+        !desktop.is_empty() && !user.is_empty(),
+        "Pass non-empty --desktop and --user with --kind rdp-password"
+    );
+    Ok((desktop, user))
+}
+
+fn trim_password_input(mut input: Zeroizing<String>) -> Result<Zeroizing<String>> {
     ensure!(input.len() <= 4096, "Credential is too long");
     if input.ends_with('\n') {
         input.pop();
@@ -175,7 +214,18 @@ fn password_input(mut input: Zeroizing<String>) -> Result<Zeroizing<String>> {
             input.pop();
         }
     }
+    Ok(input)
+}
+
+fn password_input(input: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    let input = trim_password_input(input)?;
     validate_password(&input)?;
+    Ok(input)
+}
+
+fn rdp_password_input(input: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    let input = trim_password_input(input)?;
+    validate_rdp_password(&input)?;
     Ok(input)
 }
 
@@ -209,6 +259,62 @@ fn password_tool(action: &str, profile: &Path, user: &str, kind: Kind) -> Result
     let account = format!("{:x}", Sha256::digest(user.as_bytes()));
     command.args(["account", &account]);
     Ok(command)
+}
+
+fn rdp_tool(action: &str, profile: &Path, desktop: &str, user: &str) -> Result<Command> {
+    let mut command = tool(action, profile, Kind::RdpPassword)?;
+    let desktop = format!(
+        "{:x}",
+        Sha256::digest(desktop.trim().to_ascii_lowercase().as_bytes())
+    );
+    let account = format!(
+        "{:x}",
+        Sha256::digest(user.trim().to_lowercase().as_bytes())
+    );
+    command.args(["desktop", &desktop, "account", &account]);
+    Ok(command)
+}
+
+pub fn rdp_password(
+    profile: &Path,
+    desktop: &str,
+    user: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    let Some(value) = read_value(rdp_tool("lookup", profile, desktop, user)?)? else {
+        return Ok(None);
+    };
+    let value = std::str::from_utf8(&value).context("Invalid saved Windows password")?;
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    validate_rdp_password(value)?;
+    Ok(Some(Zeroizing::new(value.to_owned())))
+}
+
+pub fn remember_rdp_password(
+    profile: &Path,
+    desktop: &str,
+    user: &str,
+    password: &str,
+) -> Result<()> {
+    validate_rdp_password(password)?;
+    store(
+        rdp_tool("store", profile, desktop, user)?,
+        password.as_bytes(),
+    )
+}
+
+pub fn forget_rdp_password(profile: &Path, desktop: &str, user: &str) -> Result<()> {
+    if read_value(rdp_tool("lookup", profile, desktop, user)?)?.is_some() {
+        let result = rdp_tool("clear", profile, desktop, user)?.output()?;
+        let removed = result.status.success()
+            || read_value(rdp_tool("lookup", profile, desktop, user)?)?.is_none();
+        if !removed {
+            return Err(tool_error(
+                "GNOME Keyring could not remove the saved Windows password",
+                &result.stderr,
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn remembered_password(
@@ -301,6 +407,8 @@ fn tool(action: &str, profile: &Path, kind: Kind) -> Result<Command> {
             command.arg("--label=VPN RDP GNOME session password");
         } else if matches!(kind, Kind::SavedPassword | Kind::VpnPassword) {
             command.arg("--label=VPN RDP GNOME VPN password");
+        } else if matches!(kind, Kind::RdpPassword) {
+            command.arg("--label=VPN RDP GNOME Windows password");
         } else {
             command.arg("--label=VPN RDP GNOME TOTP seed");
         }
@@ -403,6 +511,14 @@ pub fn validate_password(password: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_rdp_password(password: &str) -> Result<()> {
+    ensure!(
+        !password.is_empty() && password.len() <= 1024 && !password.contains(['\r', '\n', '\0']),
+        "Enter a non-empty single-line Windows password"
+    );
+    Ok(())
+}
+
 fn decode(input: &str) -> Result<Zeroizing<Vec<u8>>> {
     let input = input.trim();
     let hex = input
@@ -470,6 +586,7 @@ mod tests {
         let error = run(Action::Store {
             profile: PathBuf::from("/unused.ovpn"),
             user: None,
+            desktop: None,
             algorithm: Algorithm::Sha1,
             period: 30,
             kind: Kind::VpnPassword,
@@ -552,6 +669,46 @@ mod tests {
             assert!(action.is_ok());
         }
         assert!(Kind::from_str("session-password", false).is_err());
+        for action in [
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "store",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--desktop",
+                "aw-36152",
+                "--user",
+                "alice@example.invalid",
+                "--kind",
+                "rdp-password",
+            ]),
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "status",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--desktop",
+                "aw-36152",
+                "--user",
+                "alice@example.invalid",
+                "--kind",
+                "rdp-password",
+            ]),
+            TestCli::try_parse_from([
+                "vpn-rdp-gnome",
+                "forget",
+                "--profile",
+                "/tmp/vpn.ovpn",
+                "--desktop",
+                "aw-36152",
+                "--user",
+                "alice@example.invalid",
+                "--kind",
+                "rdp-password",
+            ]),
+        ] {
+            assert!(action.is_ok());
+        }
     }
 
     #[test]
@@ -566,6 +723,7 @@ mod tests {
             run(Action::Store {
                 profile: profile.clone(),
                 user: None,
+                desktop: None,
                 algorithm: Algorithm::Sha1,
                 period: 30,
                 kind: Kind::SavedPassword,
@@ -578,18 +736,69 @@ mod tests {
             run(Action::Status {
                 profile: profile.clone(),
                 user: Some(String::new()),
+                desktop: None,
                 kind: Kind::SavedPassword,
             })
             .is_err()
         );
         assert!(
             run(Action::Forget {
-                profile,
+                profile: profile.clone(),
                 user: None,
+                desktop: None,
                 kind: Kind::SavedPassword,
             })
             .is_err()
         );
+        assert!(rdp_fields(Some("aw-36152"), Some("alice")).is_ok());
+        assert!(rdp_fields(None, Some("alice")).is_err());
+        assert!(rdp_fields(Some("aw-36152"), Some("  ")).is_err());
+        assert!(rdp_fields(Some(" "), Some("alice")).is_err());
+        assert!(
+            run(Action::Status {
+                profile,
+                user: Some("alice".into()),
+                desktop: None,
+                kind: Kind::RdpPassword,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("--desktop")
+        );
+    }
+
+    #[test]
+    fn rdp_password_entries_are_scoped_to_profile_desktop_and_account() {
+        let profile = PathBuf::from("/tmp/example.ovpn");
+        let args = |command: Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let first = args(rdp_tool("lookup", &profile, "AW-36152", " Alice ").unwrap());
+        assert!(first.contains(&"kind".into()));
+        assert!(first.contains(&"rdp-password".into()));
+        assert!(first.contains(&"desktop".into()));
+        assert!(first.contains(&"account".into()));
+        let normalized = args(rdp_tool("lookup", &profile, "aw-36152", "alice").unwrap());
+        assert_eq!(first, normalized);
+        let other_desktop = args(rdp_tool("lookup", &profile, "aw-62639", "alice").unwrap());
+        assert_ne!(first, other_desktop);
+        let other_user = args(rdp_tool("lookup", &profile, "aw-36152", "bob").unwrap());
+        assert_ne!(first, other_user);
+        assert!(
+            !first
+                .iter()
+                .any(|arg| arg.contains("Alice") || arg.contains("aw-36152"))
+        );
+        assert_eq!(
+            rdp_password_input(Zeroizing::new("windows-pass\r\n".into()))
+                .unwrap()
+                .as_str(),
+            "windows-pass"
+        );
+        assert!(rdp_password_input(Zeroizing::new("\n".into())).is_err());
     }
 
     #[test]

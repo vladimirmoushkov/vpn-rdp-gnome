@@ -111,9 +111,8 @@ export function desktopConfigFrom(settings, monitor = shellMonitor()) {
     };
 }
 
-export function configFrom(settings, monitor = shellMonitor()) {
+export function profileConfigFrom(settings, monitor = shellMonitor()) {
     return {
-        ...desktopConfigFrom(settings, monitor),
         profile: settings.get_string('profile'),
         vpnSubnet: settings.get_string('vpn-subnet'),
         vpnUser: settings.get_string('vpn-user').trim(),
@@ -122,6 +121,14 @@ export function configFrom(settings, monitor = shellMonitor()) {
         recoverVpn: settings.get_boolean('recover-vpn'),
         resumeVpn: settings.get_boolean('resume-vpn'),
         machines: machineTargets(settings),
+    };
+}
+
+export function configFrom(settings, monitor = shellMonitor()) {
+    return {
+        ...desktopConfigFrom(settings, monitor),
+        ...profileConfigFrom(settings, monitor),
+        desktops: desktopConfigs(settings, monitor),
     };
 }
 
@@ -163,14 +170,45 @@ export function profileViews(settings) {
 }
 
 // The desktops stored for one profile. The selected desktop is always
-// mirrored into the original host, port and sign-in keys.
+// mirrored into the original host, port and sign-in keys. Labels are derived
+// from the saved hostname or VPN address, never from a separate display name.
+export function rdpDesktopIdentity(machine) {
+    const host = machine.host.trim().toLowerCase();
+    if (host) return host;
+    return machine.desktopIp.trim();
+}
+
+export function desktopLabelFor(machine) {
+    const host = machine.host.trim().toLowerCase();
+    if (host) return host;
+    const ip = machine.desktopIp.trim();
+    if (ip) return ip;
+    return 'New desktop';
+}
+
+export function normalizeMachines(machines) {
+    const used = new Set();
+    return machines.map(machine => {
+        const base = desktopLabelFor(machine);
+        let name = base;
+        let serial = 2;
+        while (used.has(name)) name = `${base} ${serial++}`;
+        used.add(name);
+        return {...machine, name, baseName: base};
+    });
+}
+
 export function machinesFrom(settings) {
     const raw = settings.get_value('desktop-machines')?.deepUnpack?.() ?? [];
+    const rawName = settings.get_string('desktop-machine').trim();
     if (raw.length > 0)
-        return raw.map(([name, values]) => {
-            const field = (key, fallback) => (values[key] ? values[key].unpack() : fallback);
+        return normalizeMachines(raw.map(([storedName, values]) => {
+            const field = (key, fallback) => {
+                const value = values[key];
+                return value && typeof value.unpack === 'function' ? value.unpack() : value ?? fallback;
+            };
             return {
-                name,
+                storedName,
                 host: field('host', ''),
                 desktopIp: field('desktop-ip', ''),
                 addressSaved: field('address-saved', false),
@@ -178,17 +216,17 @@ export function machinesFrom(settings) {
                 rdpUser: field('rdp-user', ''),
                 auth: field('auth', 'classic'),
             };
-        });
+        }));
     const {host, ip} = desktopAddress(settings);
-    return [{
-        name: settings.get_string('desktop-machine').trim() || 'Remote Desktop',
+    return normalizeMachines([{
+        storedName: rawName,
         host,
         desktopIp: ip,
         addressSaved: settings.get_boolean('address-saved'),
         port: settings.get_uint('port'),
         rdpUser: settings.get_string('rdp-user').trim(),
         auth: settings.get_string('auth'),
-    }];
+    }]);
 }
 
 function machineMulti(settings) {
@@ -196,10 +234,17 @@ function machineMulti(settings) {
     return raw.length > 1;
 }
 
+export function selectedMachineFrom(settings, machines = machinesFrom(settings)) {
+    const stored = settings.get_string('desktop-machine').trim();
+    return machines.find(machine => machine.name === stored || machine.storedName === stored) ??
+        machines[0] ?? null;
+}
+
 export function machineIdFor(settings) {
     const profile = settings.get_string('connection-name');
     if (!machineMulti(settings)) return profile;
-    const name = settings.get_string('desktop-machine').trim() || 'Remote Desktop';
+    const machine = selectedMachineFrom(settings);
+    const name = machine?.name || settings.get_string('desktop-machine').trim() || 'New desktop';
     return `${profile} · ${name}`;
 }
 
@@ -207,11 +252,11 @@ export function machineInfos(settings) {
     const views = profileViews(settings);
     const infos = [];
     for (const view of views) {
-        const multi = machineMulti(view.settings);
-        const selectedMachine = machinesFrom(view.settings)[0]?.name ?? 'Remote Desktop';
-        for (const machine of machinesFrom(view.settings)) {
+        const machines = machinesFrom(view.settings);
+        const selectedMachine = selectedMachineFrom(view.settings, machines)?.name;
+        for (const machine of machines) {
             infos.push({
-                id: multi ? `${view.name} · ${machine.name}` : view.name,
+                id: machineMulti(view.settings) ? `${view.name} · ${machine.name}` : view.name,
                 profile: view.name,
                 name: machine.name,
                 machine,
@@ -233,6 +278,14 @@ export function machineTargets(settings) {
 }
 
 function machineView(base, machine, multi) {
+    const values = {
+        host: machine.host,
+        'desktop-ip': machine.desktopIp,
+        'address-saved': machine.addressSaved,
+        port: machine.port,
+        'rdp-user': machine.rdpUser,
+        auth: machine.auth,
+    };
     return {
         get_string: key => {
             if (key === 'connection-name') return base.get_string('connection-name');
@@ -246,7 +299,8 @@ function machineView(base, machine, multi) {
         get_uint: key => (key === 'port' ? machine.port : base.get_uint(key)),
         get_int: key => base.get_int(key),
         get_boolean: key => (key === 'address-saved' ? machine.addressSaved : base.get_boolean(key)),
-        get_value: key => key === 'desktop-machines' ? {deepUnpack: () => (multi ? [[machine.name, {}], [machine.name, {}]] : [])} :
+        get_value: key => key === 'desktop-machines' ?
+            {deepUnpack: () => (multi ? [[machine.name, values], [machine.name, values]] : [[machine.name, values]])} :
             base.get_value?.(key),
         get_default_value: key => base.get_default_value(key),
     };
@@ -256,7 +310,26 @@ export function profileDesktopConfig(settings, id) {
     const info = machineInfos(settings).find(machine => machine.id === id);
     if (!info) return null;
     const view = machineView(info.view.settings, info.machine, machineMulti(info.view.settings));
-    return desktopConfigFrom(view);
+    return {...desktopConfigFrom(view), connectionName: info.id};
+}
+
+export function profileMachineConfig(settings, id, monitor = shellMonitor()) {
+    const info = machineInfos(settings).find(machine => machine.id === id);
+    if (!info) return null;
+    const view = machineView(info.view.settings, info.machine, machineMulti(info.view.settings));
+    return {
+        ...configFrom(settings, monitor),
+        ...desktopConfigFrom(view, monitor),
+        connectionName: info.id,
+        desktops: desktopConfigs(settings, monitor),
+    };
+}
+
+export function desktopConfigs(settings, monitor = shellMonitor()) {
+    return machineInfos(settings).map(info => {
+        const view = machineView(info.view.settings, info.machine, machineMulti(info.view.settings));
+        return {...desktopConfigFrom(view, monitor), connectionName: info.id};
+    }).filter(config => config.host || config.desktopIp);
 }
 
 export function connectionIssue(method, config) {
