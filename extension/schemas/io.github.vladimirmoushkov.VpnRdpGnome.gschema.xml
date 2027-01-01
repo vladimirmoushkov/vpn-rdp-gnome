@@ -13,6 +13,8 @@
     <key name="port" type="u"><default>3389</default><range min="1" max="65535"/></key>
     <key name="rdp-user" type="s"><default>''</default></key>
     <key name="auth" type="s"><default>'classic'</default><choices><choice value="classic"/><choice value="entra"/></choices></key>
+    <key name="desktop-machines" type="a(sa{sv})"><default>[]</default></key>
+    <key name="desktop-machine" type="s"><default>''</default></key>
     <key name="totp-mode" type="s"><default>'auto'</default><choices><choice value="auto"/><choice value="off"/><choice value="required"/></choices></key>
     <key name="use-keyring" type="b"><default>false</default></key>
     <key name="reuse-entra-session" type="b"><default>false</default></key>

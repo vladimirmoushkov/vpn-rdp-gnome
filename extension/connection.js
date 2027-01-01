@@ -95,7 +95,7 @@ export function sharingSummary(config) {
 export function desktopConfigFrom(settings, monitor = shellMonitor()) {
     const {host, ip} = desktopAddress(settings);
     return {
-        connectionName: settings.get_string('connection-name'),
+        connectionName: machineIdFor(settings),
         windowScale: monitor?.scale,
         windowSize: monitor ? windowSize(settings, monitor) : undefined,
         host,
@@ -136,6 +136,8 @@ function profileSettingsView(settings, name) {
         get_uint: key => lookup(key).unpack(),
         get_int: key => lookup(key).unpack(),
         get_boolean: key => lookup(key).unpack(),
+        get_value: key => key === 'connection-name' ? new GLib.Variant('s', name) : lookup(key),
+        get_default_value: key => settings.get_default_value(key),
     };
 }
 
@@ -160,16 +162,101 @@ export function profileViews(settings) {
     return views;
 }
 
-export function machineTargets(settings) {
-    return profileViews(settings).map(({name, settings: view}) => {
-        const {host, ip} = desktopAddress(view);
-        return {name, host, desktopIp: ip || null, port: view.get_uint('port')};
-    }).filter(machine => machine.host || machine.desktopIp);
+// The desktops stored for one profile. The selected desktop is always
+// mirrored into the original host, port and sign-in keys.
+export function machinesFrom(settings) {
+    const raw = settings.get_value('desktop-machines')?.deepUnpack?.() ?? [];
+    if (raw.length > 0)
+        return raw.map(([name, values]) => {
+            const field = (key, fallback) => (values[key] ? values[key].unpack() : fallback);
+            return {
+                name,
+                host: field('host', ''),
+                desktopIp: field('desktop-ip', ''),
+                addressSaved: field('address-saved', false),
+                port: field('port', 3389),
+                rdpUser: field('rdp-user', ''),
+                auth: field('auth', 'classic'),
+            };
+        });
+    const {host, ip} = desktopAddress(settings);
+    return [{
+        name: settings.get_string('desktop-machine').trim() || 'Remote Desktop',
+        host,
+        desktopIp: ip,
+        addressSaved: settings.get_boolean('address-saved'),
+        port: settings.get_uint('port'),
+        rdpUser: settings.get_string('rdp-user').trim(),
+        auth: settings.get_string('auth'),
+    }];
 }
 
-export function profileDesktopConfig(settings, name) {
-    const view = profileViews(settings).find(machine => machine.name === name)?.settings;
-    return view ? desktopConfigFrom(view) : null;
+function machineMulti(settings) {
+    const raw = settings.get_value('desktop-machines')?.deepUnpack?.() ?? [];
+    return raw.length > 1;
+}
+
+export function machineIdFor(settings) {
+    const profile = settings.get_string('connection-name');
+    if (!machineMulti(settings)) return profile;
+    const name = settings.get_string('desktop-machine').trim() || 'Remote Desktop';
+    return `${profile} · ${name}`;
+}
+
+export function machineInfos(settings) {
+    const views = profileViews(settings);
+    const infos = [];
+    for (const view of views) {
+        const multi = machineMulti(view.settings);
+        const selectedMachine = machinesFrom(view.settings)[0]?.name ?? 'Remote Desktop';
+        for (const machine of machinesFrom(view.settings)) {
+            infos.push({
+                id: multi ? `${view.name} · ${machine.name}` : view.name,
+                profile: view.name,
+                name: machine.name,
+                machine,
+                view,
+                selected: view.selected && machine.name === selectedMachine,
+            });
+        }
+    }
+    return infos;
+}
+
+export function machineTargets(settings) {
+    return machineInfos(settings).map(info => ({
+        name: info.id,
+        host: info.machine.host,
+        desktopIp: info.machine.desktopIp || null,
+        port: info.machine.port,
+    })).filter(machine => machine.host || machine.desktopIp);
+}
+
+function machineView(base, machine, multi) {
+    return {
+        get_string: key => {
+            if (key === 'connection-name') return base.get_string('connection-name');
+            if (key === 'desktop-machine') return machine.name;
+            if (key === 'host') return machine.host;
+            if (key === 'desktop-ip') return machine.desktopIp;
+            if (key === 'rdp-user') return machine.rdpUser;
+            if (key === 'auth') return machine.auth;
+            return base.get_string(key);
+        },
+        get_uint: key => (key === 'port' ? machine.port : base.get_uint(key)),
+        get_int: key => base.get_int(key),
+        get_boolean: key => (key === 'address-saved' ? machine.addressSaved : base.get_boolean(key)),
+        get_value: key => key === 'desktop-machines' ? {deepUnpack: () => (multi ? [[machine.name, {}], [machine.name, {}]] : [])} :
+            base.get_value?.(key),
+        get_default_value: key => base.get_default_value(key),
+    };
+}
+
+export function profileDesktopConfig(settings, id) {
+    const info = machineInfos(settings).find(machine => machine.id === id);
+    if (!info) return null;
+    const view = machineView(info.view.settings, info.machine, machineMulti(info.view.settings));
+    return desktopConfigFrom(view);
 }
 
 export function connectionIssue(method, config) {

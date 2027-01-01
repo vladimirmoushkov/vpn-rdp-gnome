@@ -45,6 +45,7 @@ const keys = [
     'start-with-session', 'recover-vpn', 'resume-vpn',
     'host', 'desktop-ip', 'address-saved', 'port', 'rdp-user', 'auth',
     'reuse-entra-session', 'review-certificate', 'fullscreen', 'fullscreen-monitor', 'multimon', 'window-percent',
+    'desktop-machines', 'desktop-machine',
     'audio-mode', ...optInKeys,
 ];
 

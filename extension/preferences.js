@@ -7,8 +7,8 @@ import {addSharingPage} from './sharing-page.js';
 import {showChecks} from './diagnostics.js';
 import {changeProfile, draftGuard, profileNameIssue, profileNames} from './profiles.js';
 import {closeDesktopById, configFrom, connectionIssue, desktopAddress, desktopConfigFrom,
-    desktopMonitor, request, sessionView, sharingSummary, shellName, showDesktopById,
-    watchSession} from './connection.js';
+    desktopMonitor, machineIdFor, request, sessionView, sharingSummary, shellName,
+    showDesktopById, watchSession} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -65,90 +65,252 @@ function runHostsCommand(argv) {
     }));
 }
 
-function desktopAddressGroup(page, settings, onPending) {
-    const group = new Adw.PreferencesGroup({title: 'Desktop address',
-        description: 'Enter the hostname, the VPN IP, or both. Microsoft Entra requires the hostname. Saving both also updates /etc/hosts.'});
-    page.add(group);
-    let address = desktopAddress(settings);
-    const hostRow = new Adw.EntryRow({title: 'Desktop hostname', text: address.host});
-    const ipRow = new Adw.EntryRow({title: 'Desktop IP address', text: address.ip});
-    group.add(hostRow);
-    group.add(ipRow);
-    const saveRow = new Adw.ActionRow({title: 'Apply desktop address'});
-    const save = button('Save', apply);
-    const revert = button('Revert', reload);
-    save.add_css_class('suggested-action');
-    saveRow.add_suffix(revert);
-    saveRow.add_suffix(save);
-    group.add(saveRow);
-    let applying = false;
-    const dirty = () => hostRow.text.trim() !== address.host || ipRow.text.trim() !== address.ip;
-    function updateButtons() {
-        revert.visible = dirty();
-        revert.sensitive = !applying;
-        // A saved hostname/IP pair can be applied again to repair its hosts entry.
-        save.sensitive = !applying && (dirty() || Boolean(address.host && address.ip));
-        onPending(applying || dirty());
-    }
-    function changed() {
-        saveRow.subtitle = dirty() ? 'Unsaved changes. Save or revert before connecting.' : '';
-        updateButtons();
-    }
-    function reload() {
-        address = desktopAddress(settings);
-        hostRow.text = address.host;
-        ipRow.text = address.ip;
-        changed();
-    }
-    function showTargetProfile() {
-        group.title = 'Desktop address · ' + GLib.markup_escape_text(settings.get_string('connection-name'), -1);
-        reload();
-    }
-    settings.connect('changed::connection-name', showTargetProfile);
-    showTargetProfile();
-    hostRow.connect('changed', changed);
-    ipRow.connect('changed', changed);
-    for (const key of ['host', 'desktop-ip', 'address-saved', 'routes']) {
-        settings.connect(`changed::${key}`, () => {
-            if (applying) return;
-            if (!dirty()) {
-                reload();
-                return;
-            }
-            address = desktopAddress(settings);
-            changed();
-            if (dirty()) saveRow.subtitle = 'Address changed elsewhere. Revert to load it or save your edits.';
+function machineRecords(settings) {
+    const raw = settings.get_value('desktop-machines')?.deepUnpack?.() ?? [];
+    if (raw.length > 0)
+        return raw.map(([name, values]) => {
+            const field = (key, fallback) => (values[key] ? values[key].unpack() : fallback);
+            return {
+                name,
+                host: field('host', ''),
+                desktopIp: field('desktop-ip', ''),
+                addressSaved: field('address-saved', false),
+                port: field('port', 3389),
+                rdpUser: field('rdp-user', ''),
+                auth: field('auth', 'classic'),
+            };
         });
-    }
-    changed();
+    const {host, ip} = desktopAddress(settings);
+    return [{
+        name: settings.get_string('desktop-machine').trim() || 'Remote Desktop',
+        host,
+        desktopIp: ip,
+        addressSaved: settings.get_boolean('address-saved'),
+        port: settings.get_uint('port'),
+        rdpUser: settings.get_string('rdp-user').trim(),
+        auth: settings.get_string('auth'),
+    }];
+}
 
-    async function apply() {
+function machineVariant(machine) {
+    return [machine.name, {
+        host: new GLib.Variant('s', machine.host),
+        'desktop-ip': new GLib.Variant('s', machine.desktopIp),
+        'address-saved': new GLib.Variant('b', machine.addressSaved),
+        port: new GLib.Variant('u', machine.port),
+        'rdp-user': new GLib.Variant('s', machine.rdpUser),
+        auth: new GLib.Variant('s', machine.auth),
+    }];
+}
+
+// One profile holds up to four Windows desktops. The selected desktop stays
+// mirrored into the original GSettings keys for Home, the service and upgrades.
+function desktopMachinesGroup(page, settings, onPending) {
+    const group = new Adw.PreferencesGroup({title: 'Remote desktops',
+        description: 'Add up to four Windows desktops for this OpenVPN profile. Each tab keeps its own address and Windows sign-in.'});
+    page.add(group);
+    const host = new Adw.PreferencesRow({activatable: false, selectable: false});
+    const notebook = new Gtk.Notebook({scrollable: false});
+    host.set_child(notebook);
+    group.add(host);
+    const addRow = new Adw.ActionRow({title: 'RDP tabs'});
+    const add = button('Add desktop', addMachine);
+    add.add_css_class('flat');
+    addRow.add_suffix(add);
+    group.add(addRow);
+
+    let machines = machineRecords(settings);
+    let applying = false;
+    let syncing = false;
+    const pages = new Map();
+    const authListeners = new Set();
+    const emitAuth = () => { for (const callback of authListeners) callback(); };
+    const dirty = () => [...pages.values()].some(item => item.dirty());
+    const emitPending = () => onPending(applying || dirty());
+    const emitChanged = () => { emitPending(); emitAuth(); };
+
+    function selectedName() {
+        const name = settings.get_string('desktop-machine').trim();
+        return machines.some(machine => machine.name === name) ? name : machines[0]?.name ?? 'Remote Desktop';
+    }
+
+    function persist(machinesToSave, name) {
+        const edit = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
+        edit.delay();
+        edit.set_value('desktop-machines', new GLib.Variant('a(sa{sv})',
+            machinesToSave.map(machine => machineVariant(machine))));
+        edit.set_string('desktop-machine', name);
+        edit.apply();
+    }
+
+    function mirror(machine) {
+        const edit = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
+        edit.delay();
+        edit.set_string('desktop-machine', machine.name);
+        edit.set_string('host', machine.host);
+        edit.set_string('desktop-ip', machine.desktopIp);
+        edit.set_boolean('address-saved', machine.addressSaved);
+        edit.set_uint('port', machine.port);
+        edit.set_string('rdp-user', machine.rdpUser);
+        edit.set_string('auth', machine.auth);
+        edit.apply();
+    }
+
+    function replaceMachine(machine, oldName = machine.name) {
+        const index = machines.findIndex(item => item.name === oldName);
+        if (index >= 0) machines[index] = machine;
+        else machines.push(machine);
+        syncing = true;
+        persist(machines, machine.name);
+        mirror(machine);
+        syncing = false;
+    }
+
+    function buildPage(machine) {
+        const item = {
+            machine,
+            box: new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 12,
+                margin_top: 6, margin_bottom: 6, margin_start: 6, margin_end: 6}),
+            tab: new Gtk.Label({label: machine.name, xalign: 0}),
+        };
+        const address = new Adw.PreferencesGroup({title: 'Desktop address',
+            description: 'Enter the hostname, the VPN IP, or both. Microsoft Entra requires the hostname. Saving both also updates /etc/hosts.'});
+        item.nameRow = new Adw.EntryRow({title: 'Desktop name', text: machine.name});
+        item.hostRow = new Adw.EntryRow({title: 'Desktop hostname', text: machine.host});
+        item.ipRow = new Adw.EntryRow({title: 'Desktop IP address', text: machine.desktopIp});
+        const saveRow = new Adw.ActionRow({title: 'Apply desktop address'});
+        const save = button('Save', () => apply(item));
+        const revert = button('Revert', () => reload(item));
+        save.add_css_class('suggested-action');
+        saveRow.add_suffix(revert);
+        saveRow.add_suffix(save);
+        address.add(item.nameRow);
+        address.add(item.hostRow);
+        address.add(item.ipRow);
+        address.add(saveRow);
+        const desktop = new Adw.PreferencesGroup({title: 'Windows desktop'});
+        item.port = new Adw.SpinRow({title: 'RDP port', adjustment: new Gtk.Adjustment({
+            lower: 1, upper: 65535, step_increment: 1, page_increment: 100, value: machine.port})});
+        item.auth = new Adw.ComboRow({title: 'Sign-in method',
+            model: Gtk.StringList.new(['Classic Windows', 'Microsoft Entra']),
+            selected: machine.auth === 'entra' ? 1 : 0});
+        item.user = new Adw.EntryRow({title: 'Windows username', text: machine.rdpUser});
+        desktop.add(item.port);
+        desktop.add(item.auth);
+        desktop.add(item.user);
+        const removeGroup = new Adw.PreferencesGroup();
+        const removeRow = new Adw.ActionRow({title: 'Remove desktop'});
+        const removeButton = button('Remove desktop', () => removeMachine(item));
+        removeButton.add_css_class('destructive-action');
+        removeRow.add_suffix(removeButton);
+        removeGroup.add(removeRow);
+        item.box.append(address);
+        item.box.append(desktop);
+        item.box.append(removeGroup);
+        item.saved = {...machine};
+        item.saveSubtitle = text => { saveRow.subtitle = text; };
+        item.dirty = () => {
+            const authEntra = item.auth.selected === 1;
+            return item.nameRow.text.trim() !== item.saved.name ||
+                item.hostRow.text.trim() !== item.saved.host ||
+                item.ipRow.text.trim() !== item.saved.desktopIp ||
+                Math.round(item.port.value) !== item.saved.port ||
+                authEntra !== (item.saved.auth === 'entra') ||
+                item.user.text !== item.saved.rdpUser;
+        };
+        item.updateButtons = () => {
+            const changedNow = item.dirty();
+            revert.visible = changedNow;
+            revert.sensitive = !applying;
+            save.sensitive = !applying && (changedNow ||
+                Boolean(item.saved.host && item.saved.desktopIp));
+            saveRow.subtitle = changedNow ? 'Unsaved changes. Save or revert before connecting.' : '';
+            emitChanged();
+        };
+        item.updateButtons();
+        item.nameRow.connect('changed', () => {
+            item.tab.label = item.nameRow.text.trim() || machine.name;
+            item.updateButtons();
+        });
+        item.hostRow.connect('changed', item.updateButtons);
+        item.ipRow.connect('changed', item.updateButtons);
+        item.user.connect('changed', () => {
+            if (syncing) return;
+            const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
+            replaceMachine({...current, rdpUser: item.user.text});
+            item.saved = {...machines.find(value => value.name === item.machine.name)};
+            item.updateButtons();
+        });
+        item.port.connect('notify::value', () => {
+            if (syncing) return;
+            const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
+            replaceMachine({...current, port: Math.round(item.port.value)});
+            item.saved = {...machines.find(value => value.name === item.machine.name)};
+        });
+        item.auth.connect('notify::selected', () => {
+            if (syncing) return;
+            const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
+            replaceMachine({...current, auth: item.auth.selected === 1 ? 'entra' : 'classic'});
+            item.saved = {...machines.find(value => value.name === item.machine.name)};
+            emitAuth();
+        });
+        pages.set(machine.name, item);
+        notebook.append_page(item.box, item.tab);
+        return item;
+    }
+
+    function reload(item) {
+        const saved = machines.find(value => value.name === item.machine.name) ?? item.machine;
+        item.saved = {...saved};
+        syncing = true;
+        item.nameRow.text = saved.name;
+        item.hostRow.text = saved.host;
+        item.ipRow.text = saved.desktopIp;
+        item.port.value = saved.port;
+        item.auth.selected = saved.auth === 'entra' ? 1 : 0;
+        item.user.text = saved.rdpUser;
+        item.tab.label = saved.name;
+        syncing = false;
+        item.updateButtons();
+    }
+
+    async function apply(item) {
         const original = settings.get_string('connection-name');
-        const host = hostRow.text.trim().replace(/\.$/, '').toLowerCase();
-        const ip = ipRow.text.trim();
-        if (!host && !ip) {
-            saveRow.subtitle = 'Enter a desktop hostname or IP address.';
+        const name = item.nameRow.text.trim().normalize();
+        const hostValue = item.hostRow.text.trim().replace(/\.$/, '').toLowerCase();
+        const ip = item.ipRow.text.trim();
+        const duplicate = machines.some(machine => machine.name !== item.machine.name && machine.name === name);
+        if (!name) {
+            item.saveSubtitle('Enter a desktop name in the name field.');
             return;
         }
-        if (host && (host.length > 253 || Gio.InetAddress.new_from_string(host) ||
-            !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
-            saveRow.subtitle = 'Enter a valid hostname in the hostname field.';
+        if (duplicate) {
+            item.saveSubtitle('Use a unique desktop name for this tab.');
+            return;
+        }
+        if (!hostValue && !ip) {
+            item.saveSubtitle('Enter a desktop hostname or IP address.');
+            return;
+        }
+        if (hostValue && (hostValue.length > 253 || Gio.InetAddress.new_from_string(hostValue) ||
+            !hostValue.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
+            item.saveSubtitle('Enter a valid hostname in the hostname field.');
             return;
         }
         const parsed = ip && Gio.InetAddress.new_from_string(ip);
         if (ip && !parsed) {
-            saveRow.subtitle = 'Enter a valid IPv4 or IPv6 address.';
+            item.saveSubtitle('Enter a valid IPv4 or IPv6 address.');
             return;
         }
         applying = true;
-        hostRow.sensitive = ipRow.sensitive = false;
-        updateButtons();
+        item.hostRow.sensitive = item.ipRow.sensitive = false;
+        item.updateButtons();
         try {
-            if (host && ip) {
-                const [status, error] = await runHostsCommand([hostsHelper, 'check', host, ip]);
+            if (hostValue && ip) {
+                const [status, error] = await runHostsCommand([hostsHelper, 'check', hostValue, ip]);
                 if (status === 3) {
-                    saveRow.subtitle = 'Waiting for administrator authentication…';
-                    const [exit, message] = await runHostsCommand(['/usr/bin/pkexec', hostsHelper, 'upsert', host, ip]);
+                    item.saveSubtitle('Waiting for administrator authentication…');
+                    const [exit, message] = await runHostsCommand(['/usr/bin/pkexec', hostsHelper, 'upsert', hostValue, ip]);
                     if (exit === 126) throw new Error('Host mapping update cancelled.');
                     if (exit !== 0) throw new Error(message || 'Administrator authentication was not granted.');
                 } else if (status !== 0) {
@@ -157,27 +319,134 @@ function desktopAddressGroup(page, settings, onPending) {
             }
             if (settings.get_string('connection-name') !== original)
                 throw new Error('The active profile changed while saving the address.');
-            const current = desktopAddress(settings);
-            if (current.host !== address.host || current.ip !== address.ip)
-                throw new Error('Address changed elsewhere. Revert to load it or save your edits.');
-            // Publish the hostname and address as one change to other windows and the panel.
-            const edit = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
-            edit.delay();
-            if (!edit.set_string('host', host) || !edit.set_string('desktop-ip', parsed ? parsed.to_string() : '') ||
-                !edit.set_boolean('address-saved', true))
-                throw new Error('Could not save the desktop address.');
-            edit.apply();
-            reload();
-            saveRow.subtitle = host && ip ? 'Desktop address and /etc/hosts mapping saved.' : 'Desktop address saved.';
+            if (settings.get_string('desktop-machine') !== item.machine.name)
+                throw new Error(`The selected desktop changed while saving the address. ${settings.get_string('desktop-machine')} != ${item.machine.name}`);
+            const current = machines.find(value => value.name === item.machine.name) ?? item.machine;
+            replaceMachine({...current, name, host: hostValue,
+                desktopIp: parsed ? parsed.to_string() : '', addressSaved: true}, current.name);
+            const saved = machines.find(value => value.name === name);
+            if (saved && saved.name !== item.machine.name) {
+                pages.delete(item.machine.name);
+                pages.set(name, item);
+            }
+            item.machine = saved;
+            reload(item);
+            item.saveSubtitle(hostValue && ip ? 'Desktop address and /etc/hosts mapping saved.' : 'Desktop address saved.');
         } catch (error) {
-            address = desktopAddress(settings);
-            saveRow.subtitle = error.message;
+            item.saveSubtitle(error.message);
         } finally {
             applying = false;
-            hostRow.sensitive = ipRow.sensitive = true;
-            updateButtons();
+            item.hostRow.sensitive = item.ipRow.sensitive = true;
+            item.updateButtons();
         }
     }
+
+    function addMachine() {
+        if (machines.length >= 4 || applying) return;
+        let serial = machines.length + 1;
+        let name;
+        do { name = `Remote Desktop ${serial++}`; } while (machines.some(machine => machine.name === name));
+        const machine = {name, host: '', desktopIp: '', addressSaved: false,
+            port: 3389, rdpUser: '', auth: 'classic'};
+        machines.push(machine);
+        syncing = true;
+        persist(machines, name);
+        mirror(machine);
+        syncing = false;
+        add.sensitive = machines.length < 4;
+        const item = buildPage(machine);
+        notebook.set_current_page(notebook.get_n_pages() - 1);
+        item.hostRow.grab_focus();
+        emitChanged();
+    }
+
+    function removeMachine(item) {
+        if (machines.length <= 1 || applying) return;
+        const index = machines.findIndex(value => value.name === item.machine.name);
+        machines.splice(index, 1);
+        const fallback = machines[Math.min(index, machines.length - 1)];
+        syncing = true;
+        persist(machines, fallback.name);
+        mirror(fallback);
+        syncing = false;
+        const pageIndex = notebook.page_num(item.box);
+        notebook.remove_page(pageIndex);
+        pages.delete(item.machine.name);
+        for (const saved of [...machines]) reload(pages.get(saved.name));
+        const next = [...pages.values()].find(value => value.machine.name === fallback.name);
+        notebook.set_current_page(notebook.page_num(next.box));
+        add.sensitive = true;
+        emitChanged();
+    }
+
+    function loadAll() {
+        if (syncing) return;
+        const records = machineRecords(settings);
+        const name = settings.get_string('desktop-machine').trim();
+        machines = records;
+        for (const [oldName, item] of [...pages]) {
+            if (!records.some(machine => machine.name === item.machine.name)) {
+                pages.delete(item.machine.name);
+                continue;
+            }
+        }
+        // Only the selected desktop mirrors into the original keys; refresh
+        // rows whose saved values changed and keep unsaved edits in place.
+        for (const machine of records) {
+            let item = pages.get(machine.name);
+            if (!item) {
+                item = buildPage(machine);
+                continue;
+            } else if (!item.dirty()) {
+                reload(item);
+            }
+        }
+        const selected = records.some(machine => machine.name === name) ? name : records[0]?.name;
+        const selectedPage = selected ? pages.get(selected) : null;
+        if (selectedPage) {
+            const pageIndex = notebook.page_num(selectedPage.box);
+            if (notebook.get_current_page() !== pageIndex) notebook.set_current_page(pageIndex);
+        }
+        add.sensitive = records.length < 4 && !applying;
+        emitChanged();
+    }
+
+    const initial = selectedName();
+    notebook.connect('switch-page', (_, pageWidget, index) => {
+        if (syncing) return;
+        const item = [...pages.values()].find(value => notebook.page_num(value.box) === index);
+        if (!item) return;
+        const machine = machines.find(value => value.name === item.machine.name) ?? item.machine;
+        syncing = true;
+        settings.set_string('desktop-machine', machine.name);
+        mirror(machine);
+        syncing = false;
+        emitAuth();
+        emitPending();
+    });
+    syncing = true;
+    settings.set_string('desktop-machine', initial);
+    syncing = false;
+    for (const machine of machines) buildPage(machine);
+    const selectedPage = pages.get(initial);
+    if (selectedPage) notebook.set_current_page(notebook.page_num(selectedPage.box));
+    add.sensitive = machines.length < 4;
+    emitAuth();
+    emitPending();
+    const changedKeys = ['desktop-machines', 'desktop-machine', 'connection-name',
+        'host', 'desktop-ip', 'address-saved', 'port', 'rdp-user', 'auth', 'routes'];
+    for (const key of changedKeys) settings.connect(`changed::${key}`, loadAll);
+
+    return {
+        currentEntra() {
+            const item = [...pages.values()].find(value =>
+                value.machine.name === (settings.get_string('desktop-machine').trim() || selectedName()));
+            return item?.auth.selected === 1;
+        },
+        onAuthChanged(callback) {
+            authListeners.add(callback);
+        },
+    };
 }
 
 function vpnRoutingGroup(page, settings, window, binary, onPending) {
@@ -500,9 +769,9 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
     async function run(method, params) {
         try {
             if (method === 'ShowDesktop')
-                return await showDesktopById(settings.get_string('connection-name'), cancel);
+                return await showDesktopById(machineIdFor(settings), cancel);
             if (method === 'CloseDesktop') {
-                await closeDesktopById(settings.get_string('connection-name'), cancel);
+                await closeDesktopById(machineIdFor(settings), cancel);
                 await refresh();
                 return;
             }
@@ -783,32 +1052,22 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     window.add(desktop);
     actions = connectionGroup(home, vpn, desktop, settings, window, [passwordPending, seedPending], binary);
     vpnRoutingGroup(vpn, settings, window, binary, actions.subnetChanged);
-    desktopAddressGroup(desktop, settings, actions.addressChanged);
-    const target = new Adw.PreferencesGroup({title: 'Windows desktop'});
-    desktop.add(target);
-    const port = new Adw.SpinRow({title: 'RDP port', adjustment: new Gtk.Adjustment({
-        lower: 1, upper: 65535, step_increment: 1, page_increment: 100, value: settings.get_uint('port')})});
-    port.connect('notify::value', () => settings.set_uint('port', Math.round(port.value)));
-    settings.connect('changed::port', () => port.value = settings.get_uint('port'));
-    const auth = choice(target, 'Sign-in method', ['Classic Windows', 'Microsoft Entra'], settings.get_string('auth') === 'entra' ? 1 : 0);
-    auth.connect('notify::selected', () => settings.set_string('auth', auth.selected === 1 ? 'entra' : 'classic'));
-    settings.connect('changed::auth', () => auth.selected = settings.get_string('auth') === 'entra' ? 1 : 0);
-    const user = entry(target, settings, 'rdp-user', 'Windows username');
-    target.add(port);
-    const reuse = toggle(target, settings, 'reuse-entra-session', 'Reuse Microsoft sign-in',
+    const machines = desktopMachinesGroup(desktop, settings, actions.addressChanged);
+    const entourage = new Adw.PreferencesGroup({title: 'Microsoft Entra'});
+    desktop.add(entourage);
+    const reuse = toggle(entourage, settings, 'reuse-entra-session', 'Reuse Microsoft sign-in',
         'Use the app’s private sign-in window. Microsoft controls how long its session can be reused.');
+    toggle(entourage, settings, 'review-certificate', 'Review unknown or changed certificates',
+        'Trust a certificate only after checking its fingerprint. An accepted certificate is saved for this host.');
     function updateIdentity() {
-        reuse.visible = auth.selected === 1;
-        user.title = reuse.visible ? 'Microsoft Entra email' : 'Windows username';
+        reuse.visible = machines.currentEntra();
     }
-    auth.connect('notify::selected', updateIdentity);
+    machines.onAuthChanged(updateIdentity);
     updateIdentity();
     reuse.connect('notify::active', () => {
         request('SetEntraSessionReuse', null, new GLib.Variant('(b)', [reuse.active]))
             .catch(error => window.add_toast(new Adw.Toast({title: error.message})));
     });
-    toggle(target, settings, 'review-certificate', 'Review unknown or changed certificates',
-        'Trust a certificate only after checking its fingerprint. An accepted certificate is saved for this host.');
 
     const controls = new Adw.PreferencesGroup({title: 'Display'});
     desktop.add(controls);
