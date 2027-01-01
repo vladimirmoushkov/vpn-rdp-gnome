@@ -34,7 +34,8 @@ const {default: Adw} = await import('gi://Adw?version=1');
 const {default: Gtk} = await import('gi://Gtk?version=4.0');
 const {buildPreferences} = await import('../extension/preferences.js');
 
-const {configFrom, exportDesktopControl, sessionView, windowSize} = await import('../extension/connection.js');
+const {configFrom, desktopConfigFrom, exportDesktopControl, machineTargets, profileViews,
+    sessionView, windowSize} = await import('../extension/connection.js');
 const {changeProfile, profileNames} = await import('../extension/profiles.js');
 const {checkResults} = await import('../extension/diagnostics.js');
 const name = 'io.github.vladimirmoushkov.VpnRdpGnome';
@@ -143,7 +144,7 @@ esac
     window.set_visible_page(page('Home'));
     assert(button(window, 'Connect VPN + RDP')?.sensitive, 'Missing combined action');
     const preview = row('Preview desktop in the top bar');
-    assert(!preview.active, 'Desktop preview must be opt-in');
+    assert(preview.active, 'Desktop preview should default on');
     const size = row('Window size (%)');
     assert(!size.sensitive && size.value === 85, 'Unexpected full-screen window size controls');
     assert(windowSize(settings, {width: 1920, height: 1080}).join() === '1632,918', 'Wrong desktop size');
@@ -188,10 +189,13 @@ esac
         'Add profile failed');
     assert(!settings.get_string('profile') && !settings.get_string('host') &&
         !settings.get_boolean('clipboard') && !settings.get_boolean('window-glow'), 'New profile leaked settings');
+    assert(preview.active, 'New profile lost default desktop preview');
     assert(profiles.selected_item.string === 'Lab', 'Selection failed to sync');
     await rejected('add', 'default');
     await rejected('rename', ' ');
     settings.set_string('host', 'lab.invalid');
+    external.set_boolean('desktop-preview', false);
+    assert(!preview.active, 'Preview switch did not follow the panel');
     external.set_boolean('desktop-preview', true);
     assert(preview.active, 'Preview switch did not follow the panel');
     row('Open in full screen').active = false;
@@ -234,7 +238,7 @@ esac
     }
     assert(sharing().smartCards && !sharing().securityKeys && sharing().clipboardFiles, 'Sharing settings lost');
     await change('duplicate', 'Copy');
-    assert(!preview.active && !settings.get_boolean('desktop-preview'), 'Copy inherited desktop preview');
+    assert(preview.active && settings.get_boolean('desktop-preview'), 'Copy lost desktop preview');
     assert(size.value === 90 && size.sensitive, 'Copy lost window size');
     assert(!sharing().clipboard && !sharing().smartCards && !sharing().camera && !sharing().printers &&
         !sharing().microphone && !sharing().sharedFolder, 'Copy inherited sharing permissions');
@@ -263,7 +267,7 @@ esac
     assert(profiles.sensitive, 'Revert failed to enable profiles');
     await change('remove');
     await rejected('remove');
-    assert(!preview.active, 'Default inherited desktop preview');
+    assert(preview.active, 'Default lost desktop preview');
     assert(size.value === 85 && !size.sensitive, 'Default inherited window size');
     assert(external.get_string('profile') === profile && profiles.selected_item.string === 'Default',
         'Original OpenVPN file not restored');
@@ -295,7 +299,7 @@ esac
     await waitFor(() => button(window, 'Cancel VPN')?.sensitive, 'Missing VPN cancellation');
     update('connected', 'closed', 'VPN connected', false, 0, 3900, '');
     await waitFor(() => button(window, 'Connect RDP')?.sensitive, 'Missing RDP action for an active VPN');
-    assert(!profiles.sensitive, 'Profile change allowed while connected');
+    assert(profiles.sensitive, 'Profile change unavailable while connected');
     await rejected('add', 'Busy');
     assert(row('Split-tunnel VPN').subtitle.includes('1 h 5 min'), 'Incorrect VPN duration');
     const connect = button(window, 'Connect RDP');
@@ -377,6 +381,53 @@ esac
     assert(!configFrom(settings).useKeyring && !row('TOTP seed').text, 'Manual mode retained a pending seed');
     method.selected = 1;
     assert(configFrom(settings).totpMode === 'off' && configFrom(settings).useKeyring, 'Password mode may use a seed');
+
+    const shared = '/tmp/shared-machine.ovpn';
+    const machineValues = {
+        'connection-name': new GLib.Variant('s', 'Office'),
+        profile: new GLib.Variant('s', shared),
+        host: new GLib.Variant('s', 'office.example.invalid'),
+        'desktop-ip': new GLib.Variant('s', '10.20.30.40'),
+        'address-saved': new GLib.Variant('b', true),
+        port: new GLib.Variant('u', 3389),
+        'saved-connections': new GLib.Variant('a(sa{sv})', [
+            ['Lab', {profile: new GLib.Variant('s', shared),
+                host: new GLib.Variant('s', 'lab.example.invalid'),
+                'desktop-ip': new GLib.Variant('s', '10.20.30.41'),
+                'address-saved': new GLib.Variant('b', true),
+                port: new GLib.Variant('u', 3390)}],
+            ['Other', {profile: new GLib.Variant('s', '/tmp/other-machine.ovpn'),
+                host: new GLib.Variant('s', 'other.example.invalid')}],
+        ]),
+    };
+    const machineSettings = {
+        get_string: key => (machineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_uint: key => (machineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_int: key => (machineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_boolean: key => (machineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_value: key => machineValues[key] ?? settings.get_default_value(key),
+        get_default_value: key => settings.get_default_value(key),
+    };
+    assert(profileViews(machineSettings).map(view => view.name).join() === 'Lab,Office',
+        'Machines on another VPN leaked into the group');
+    const targets = machineTargets(machineSettings);
+    assert(targets.length === 2 && targets.some(machine => machine.name === 'Lab' &&
+        machine.desktopIp === '10.20.30.41' && machine.port === 3390), 'Missing machine routes');
+    const machineConfig = desktopConfigFrom(machineSettings);
+    const activeMachine = sessionView({vpn: 'connected', seconds: 5, desktops: {
+        Office: {state: 'signed-in', pid: 42, target: 'office.example.invalid:3389',
+            message: '', error: false},
+        Lab: {state: 'opening', pid: 0, target: '', message: '', error: false},
+    }}, machineConfig);
+    assert(activeMachine.active && activeMachine.target === 'office.example.invalid:3389' &&
+        activeMachine.method === 'OpenDesktopWithSettings', 'Selected machine state was lost');
+    const closedMachine = sessionView({vpn: 'connected', desktops: {
+        Lab: {state: 'signed-in', pid: 43, target: 'lab.example.invalid:3390',
+            message: '', error: false},
+    }}, machineConfig);
+    assert(!closedMachine.active && closedMachine.target === 'office.example.invalid',
+        'Another machine state leaked into the selected profile');
+
     for (const user of ['a', 'al', 'ali', 'alice']) row('VPN username').text = user;
     const status = row('Password in Keyring');
     await waitFor(() => status.subtitle.startsWith('No password saved'), 'Missing initial password status');

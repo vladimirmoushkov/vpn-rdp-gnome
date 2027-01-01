@@ -69,10 +69,13 @@ export default class TestPreview extends Extension {
         await this._testShortcuts(win);
         await this._testFullscreenMonitor(win);
         menu.open({animate: false});
-        await pause(300);
-        assert(!preview._clone && preview._toggle.visible, 'Preview must start off');
+        await until(() => preview._clone?.mapped, 'Default preview did not appear');
+        assert(preview._toggle.visible && preview._toggle.state, 'Preview should default on');
         preview._toggle.activate();
-        await until(() => preview._clone?.mapped, 'Preview did not appear');
+        assert(!preview._clone && !this._settings.get_boolean('desktop-preview'),
+            'Turning preview off from the menu failed');
+        preview._toggle.activate();
+        await until(() => preview._clone?.mapped, 'Turning preview on from the menu failed');
         assert(preview._clone.source === actor, 'Wrong preview source');
         const checkSize = () => {
             const [w, h] = preview._clone.get_size();
@@ -157,10 +160,14 @@ export default class TestPreview extends Extension {
         const workspace = win.get_workspace();
         win.maximize();
         await pause(600);
-        assert(win.is_maximized() && !win.is_fullscreen() && win.get_workspace() === workspace &&
-            !this._settings.get_boolean('fullscreen'), 'Maximize forced a full-screen session');
-        win.unmaximize();
-        await pause(450);
+        assert(win.is_fullscreen() && !win.is_maximized() && win.get_workspace() !== workspace &&
+            this._settings.get_boolean('fullscreen') && this._effects._controls?.visible,
+            `Maximize did not open the full-screen workspace with controls: fullscreen=${win.is_fullscreen()} maximized=${win.is_maximized()} workspace=${win.get_workspace() !== workspace} saved=${this._settings.get_boolean('fullscreen')} controls=${this._effects._controls?.visible}`);
+        this._effects._changeFullscreen(win);
+        await pause(600);
+        assert(!win.is_fullscreen() && win.get_workspace() === workspace &&
+            !this._settings.get_boolean('fullscreen'),
+            'Leaving full screen did not restore the previous workspace');
         win.make_fullscreen();
         await pause(500);
         assert(win.is_fullscreen() && !this._settings.get_boolean('fullscreen'),

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Check whether an Entra RDP certificate renewed with an already approved key."""
+"""Check whether an Entra RDP certificate renewed for an already approved device."""
 
 import hashlib
 from pathlib import Path
@@ -53,8 +53,8 @@ def openssl(*args, data=None):
     ).stdout
 
 
-def key_and_names(pem):
-    return openssl("x509", "-noout", "-pubkey", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
+def device_identity(pem):
+    return openssl("x509", "-noout", "-subject", "-issuer", "-nameopt", "RFC2253", data=pem)
 
 
 def remember_renewal(saved, original, host, certificate, fingerprint):
@@ -63,16 +63,16 @@ def remember_renewal(saved, original, host, certificate, fingerprint):
     if not certificate or hashlib.sha256(certificate).hexdigest() != observed:
         return False
     renewal = ssl.DER_cert_to_PEM_cert(certificate).encode("ascii")
-    # The previously approved public key anchors this TLS probe. A new key
-    # requires interactive review, including when both names match.
-    if key_and_names(original) != key_and_names(renewal):
+    # Windows issues a fresh one-day Entra device certificate, often with a new
+    # key. The approved device identity (subject and issuer) anchors this probe.
+    if device_identity(original) != device_identity(renewal):
         return False
 
     with tempfile.TemporaryDirectory(prefix=".rdp-certificate-", dir=saved.parent) as temp:
         staged = Path(temp) / "server.pem"
         staged.touch(mode=0o600)
         staged.write_bytes(renewal)
-        # The saved key is the anchor. Check the replacement's validity, name, and usage.
+        # The saved device identity is the anchor. Check the replacement's validity, name, and usage.
         openssl("verify", "-trusted", staged, "-partial_chain", "-verify_hostname", host,
                 "-purpose", "sslserver", staged)
         # "openssl verify -purpose" accepts a certificate without any EKU extension.

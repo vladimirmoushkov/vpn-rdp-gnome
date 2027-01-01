@@ -1,3 +1,16 @@
+vpn-rdp-gnome (0.11.0~ubuntu26.10) UNRELEASED; urgency=medium
+
+  * Accept renewed Entra device certificates that keep the approved
+    device identity and issuer instead of prompting for every new key.
+  * Enter full screen on the desktop workspace when maximizing the
+    desktop window, and show the fingerprint dialog in a normal window.
+  * Enable desktop preview in the top-bar menu by default for each profile.
+  * Run up to four Windows desktops on one VPN tunnel from profiles using
+    the same OpenVPN file, route every configured machine, and show a
+    focused preview for each signed-in desktop in the top-bar menu.
+
+ -- VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com>  Thu, 31 Dec 2026 00:10:00 +0200
+
 vpn-rdp-gnome (0.10.1~ubuntu26.10) stonking; urgency=medium
 
   * Keep full screen on the monitor the window is on and remember the
