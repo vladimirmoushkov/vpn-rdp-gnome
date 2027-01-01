@@ -128,6 +128,34 @@ export default class TestPreview extends Extension {
                 reject(error);
             }
         }));
+
+        const machine = (host, ip, user, auth) => [host, {
+            host: new GLib.Variant('s', host),
+            'desktop-ip': new GLib.Variant('s', ip),
+            'address-saved': new GLib.Variant('b', true),
+            port: new GLib.Variant('u', 3389),
+            'rdp-user': new GLib.Variant('s', user),
+            auth: new GLib.Variant('s', auth),
+        }];
+        this._settings.set_value('desktop-machines', new GLib.Variant('a(sa{sv})', [
+            machine('aw-36152', '10.18.51.29', 'user@example.invalid', 'entra'),
+            machine('aw-62639', '10.18.51.31', 'windows-user', 'classic'),
+        ]));
+        this._settings.set_string('desktop-machine', 'aw-62639');
+        this._settings.set_string('host', 'aw-62639');
+        this._settings.set_string('desktop-ip', '10.18.51.31');
+        this._settings.set_boolean('address-saved', true);
+        this._settings.set_string('rdp-user', 'windows-user');
+        this._settings.set_string('auth', 'classic');
+        await until(() => this._connectMenu.menu._getMenuItems().some(item =>
+            item.label?.text?.includes('aw-62639')), 'Desktop submenu missed a configured desktop');
+        const itemLabels = this._connectMenu.menu._getMenuItems().map(item => item.label?.text ?? '');
+        assert(itemLabels.some(text => text.includes('aw-36152')), 'Desktop submenu missed the first desktop');
+        assert(itemLabels.some(text => text.includes('aw-62639')), 'Desktop submenu missed the second desktop');
+        assert(this._indicator.menu._getMenuItems().some(item => item === this._openAll &&
+            item.label.text === 'Connect RDP (all)'), 'Missing all-desktops action');
+        assert(this._connectMenu.visible && this._connectMenu.label.text === 'Connect VPN',
+            'Connect VPN submenu missing');
     }
 
     async _testShortcuts(win) {

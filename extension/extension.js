@@ -9,7 +9,7 @@ import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {configFrom, connectionIssue, desktopConfigFrom, exportDesktopControl,
-    machineIdFor, machineInfos, profileDesktopConfig, request, sessionView,
+    machineIdFor, machineInfos, profileDesktopConfig, profileMachineConfig, request, sessionView,
     sharingSummary, watchSession} from './connection.js';
 import {changeProfile, profileNames} from './profiles.js';
 import {DesktopPreview} from './desktop-preview.js';
@@ -40,8 +40,6 @@ export default class VpnRdpGnome extends Extension {
         this._profiles = new PopupMenu.PopupSubMenuMenuItem('Profile', false);
         this._profiles.label.set_width(265);
         menu.addMenuItem(this._profiles);
-        this._machines = new PopupMenu.PopupMenuSection();
-        menu.addMenuItem(this._machines);
         this._syncProfiles();
         this._settings.connectObject('changed::connection-name', () => {
             this._syncProfiles();
@@ -52,8 +50,10 @@ export default class VpnRdpGnome extends Extension {
             this._render();
         }, this._indicator);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this._open = menu.addAction('Connect VPN + RDP', () => this._startConnection(this._view.method));
-        this._connect = menu.addAction('Connect VPN', () => this._startConnection('Connect'));
+        this._connectMenu = new PopupMenu.PopupSubMenuMenuItem('Connect VPN', false);
+        this._connectMenu.label.set_width(265);
+        menu.addMenuItem(this._connectMenu);
+        this._openAll = menu.addAction('Connect VPN + RDP (all)', () => this._startAll());
         this._preview = new DesktopPreview(menu, this._settings, machineId => this._activate(false, machineId));
         this._effects = new WindowEffects(this._settings, () => this._updatePreview());
         Main.sessionMode.connectObject('updated', () => this._updatePreview(), this._indicator);
@@ -124,45 +124,99 @@ export default class VpnRdpGnome extends Extension {
         }
     }
 
-    _machineAction(label, callback) {
-        const item = new PopupMenu.PopupMenuItem(label);
-        item.connect('activate', callback);
-        this._machines.addMenuItem(item);
-    }
-
-    _renderMachines() {
-        this._machines.removeAll();
+    _renderConnectMenu() {
+        const menu = this._connectMenu.menu;
+        menu.removeAll();
         const machines = machineInfos(this._settings);
         const connected = this._state.vpn === 'connected';
-        this._machines.visible = connected && machines.length > 1;
-        if (!this._machines.visible) return;
+        const busy = this._state.vpn === 'connecting' || this._state.vpn === 'recovering';
+        const currentProfile = this._settings.get_string('connection-name');
+        if (!connected && !busy) {
+            const vpnOnly = menu.addAction('Connect VPN only', () => this._startConnection('Connect'));
+            vpnOnly.label.set_width(245);
+            if (machines.length > 0) menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        }
         for (const machine of machines) {
-            if (machine.selected) continue;
             const entry = this._state.desktops?.[machine.id];
             const state = entry?.state ?? 'closed';
-            const label = machine.profile === this._settings.get_string('connection-name') ?
-                machine.name : `${machine.name} (${machine.profile})`;
+            const label = machine.profile === currentProfile ? machine.name : `${machine.name} (${machine.profile})`;
+            let text;
+            let callback;
             if (state === 'opening') {
-                this._machineAction(`Cancel sign-in · ${label}`, () =>
-                    this._call('CloseDesktopById', new GLib.Variant('(s)', [machine.id])));
+                text = `Cancel sign-in · ${label}`;
+                callback = () => this._call('CloseDesktopById', new GLib.Variant('(s)', [machine.id]));
             } else if (state === 'open' || state === 'signed-in') {
-                this._machineAction(`Show desktop · ${label}`, () =>
-                    this._activate(false, machine.id));
+                text = `Show desktop · ${label} · ${state === 'signed-in' ? 'Signed in' : 'Connected'}`;
+                callback = () => this._activate(false, machine.id);
             } else {
                 const config = profileDesktopConfig(this._settings, machine.id);
                 const issue = config ? connectionIssue('OpenDesktopWithSettings', config) :
                     'Save a desktop hostname or IP address on the Remote Desktop tab.';
-                this._machineAction(issue ? `Set up ${label}…` :
-                    `${entry?.error ? 'Reconnect' : 'Connect'} RDP · ${label}`, () => {
-                    if (issue) {
+                if (issue) {
+                    text = `Set up ${label}…`;
+                    callback = () => {
                         Main.notify('VPN Remote Desktop', issue);
                         this.openPreferences();
-                        return;
-                    }
-                    this._call('OpenDesktopWithSettings', config);
-                });
+                    };
+                } else {
+                    const action = connected ? 'Connect RDP' : 'Connect VPN + RDP';
+                    text = `${entry?.error ? 'Reconnect' : action} · ${label}`;
+                    callback = () => this._startMachine(machine);
+                }
+            }
+            const item = menu.addAction(text, callback);
+            item.label.set_width(245);
+            item.sensitive = !busy || state === 'opening';
+        }
+        if (machines.length === 0) {
+            const empty = new PopupMenu.PopupMenuItem('Add a desktop in Preferences…', {reactive: true});
+            empty.connect('activate', () => this.openPreferences());
+            menu.addMenuItem(empty);
+        }
+    }
+
+    _startMachine(machine) {
+        const connected = this._state.vpn === 'connected';
+        const config = connected ? profileDesktopConfig(this._settings, machine.id) :
+            profileMachineConfig(this._settings, machine.id);
+        if (!config) {
+            Main.notify('VPN Remote Desktop', 'Save a desktop hostname or IP address on the Remote Desktop tab.');
+            this.openPreferences();
+            return;
+        }
+        const method = connected ? 'OpenDesktopWithSettings' : 'ConnectAndOpenDesktop';
+        const issue = connectionIssue(method, config);
+        if (issue) {
+            Main.notify('VPN Remote Desktop', issue);
+            this.openPreferences();
+            return;
+        }
+        this._call(method, config);
+    }
+
+    _startAll() {
+        const config = configFrom(this._settings);
+        if (!config.profile.startsWith('/')) {
+            Main.notify('VPN Remote Desktop', 'Choose an OpenVPN profile on the VPN tab.');
+            this.openPreferences();
+            return;
+        }
+        const desktops = config.desktops ?? [];
+        if (desktops.length === 0) {
+            Main.notify('VPN Remote Desktop', 'Save a desktop hostname or IP address on the Remote Desktop tab.');
+            this.openPreferences();
+            return;
+        }
+        for (const desktop of desktops) {
+            const issue = connectionIssue('OpenDesktopWithSettings', desktop);
+            if (issue) {
+                Main.notify('VPN Remote Desktop', issue);
+                this.openPreferences();
+                return;
             }
         }
+        const method = this._state.vpn === 'connected' ? 'OpenAllDesktops' : 'ConnectAndOpenAllDesktops';
+        this._call(method, config);
     }
 
     _activate(fullscreen, machineId = null) {
@@ -241,12 +295,13 @@ export default class VpnRdpGnome extends Extension {
         const view = sessionView(this._state, config);
         this._view = view;
         this._updatePreview();
-        this._renderMachines();
+        this._renderConnectMenu();
         const {connected, active, opening, busy, canLaunch} = view;
         const {vpn} = this._state;
         this._profiles.setSensitive(vpn === 'off' || vpn === 'connected');
         const issue = canLaunch && connectionIssue(view.method, config);
         const sharing = canLaunch && !issue ? sharingSummary(config) : '';
+        const allReady = config.desktops.length > 0;
         const updates = [
             [this._sharing, 'visible', Boolean(sharing)],
             [this._sharing.label, 'text', sharing ? 'Next RDP session · ' + sharing : ''],
@@ -255,9 +310,9 @@ export default class VpnRdpGnome extends Extension {
             [this._status.label, 'text', `VPN · ${view.vpnText}\nRDP · ${view.rdpText}`],
             [this._message, 'visible', Boolean(view.detail)],
             [this._message.label, 'text', view.detail],
-            [this._open, 'visible', canLaunch],
-            [this._open.label, 'text', issue ? 'Set up connection…' : view.connectLabel],
-            [this._connect, 'visible', vpn === 'off' && !connectionIssue('Connect', config)],
+            [this._connectMenu, 'visible', true],
+            [this._openAll, 'visible', (vpn === 'off' || connected) && !busy && allReady],
+            [this._openAll.label, 'text', connected ? 'Connect RDP (all)' : 'Connect VPN + RDP (all)'],
             [this._showDesktop, 'visible', connected && active],
             [this._fullscreen, 'visible', connected && active],
             [this._close, 'visible', connected && (active || opening)],

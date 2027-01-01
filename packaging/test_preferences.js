@@ -34,8 +34,8 @@ const {default: Adw} = await import('gi://Adw?version=1');
 const {default: Gtk} = await import('gi://Gtk?version=4.0');
 const {buildPreferences} = await import('../extension/preferences.js');
 
-const {configFrom, desktopConfigFrom, exportDesktopControl, machineTargets, profileViews,
-    sessionView, windowSize} = await import('../extension/connection.js');
+const {configFrom, desktopConfigFrom, exportDesktopControl, machineInfos, machineTargets,
+    profileMachineConfig, profileViews, sessionView, windowSize} = await import('../extension/connection.js');
 const {changeProfile, profileNames} = await import('../extension/profiles.js');
 const {checkResults} = await import('../extension/diagnostics.js');
 const name = 'io.github.vladimirmoushkov.VpnRdpGnome';
@@ -93,6 +93,14 @@ function button(parent, label) {
     return [...widgets(parent)].find(widget => widget instanceof Gtk.Button && widget.label === label);
 }
 
+function currentRows(window, title) {
+    return [...widgets(window)].filter(widget => widget instanceof Adw.PreferencesRow && widget.title === title);
+}
+
+function currentRow(window, title) {
+    return currentRows(window, title)[0];
+}
+
 async function checkPreferences(window) {
     Gio.Subprocess.new(['glib-compile-schemas', '--strict', '--targetdir', directory, 'extension/schemas'],
         Gio.SubprocessFlags.NONE).wait_check(null);
@@ -101,6 +109,7 @@ async function checkPreferences(window) {
     const external = new Gio.Settings({settings_schema: settings.settings_schema});
     GLib.file_set_contents(profile, '');
     GLib.file_set_contents(helper, `#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
 if [ "$1" = folder-check ]; then
     test "$2" = -- && test "$3" = "${directory}"
     exit $?
@@ -112,15 +121,30 @@ fi
 case "$2" in
     status)
         case "$*" in
+            *rdp-password*)
+                if [ -f "$0.rdp-saved" ]; then echo saved; else echo unavailable; fi
+                echo lookup >> "$0.rdp-lookups" ;;
             *saved-password*)
                 if [ -f "$0.lookups" ]; then echo saved; else echo unavailable; fi
                 echo lookup >> "$0.lookups" ;;
             *) echo unavailable ;;
         esac ;;
     store)
-        cat >/dev/null
-        echo "Synthetic save failure" >&2
-        exit 1 ;;
+        case "$*" in
+            *rdp-password*)
+                cat >"$0.stdin"
+                touch "$0.rdp-saved"
+                echo saved ;;
+            *)
+                cat >/dev/null
+                echo "Synthetic save failure" >&2
+                exit 1 ;;
+        esac ;;
+    forget)
+        case "$*" in
+            *rdp-password*)
+                rm -f "$0.rdp-saved" ;;
+        esac ;;
     *) exit 2 ;;
 esac
 `);
@@ -258,12 +282,12 @@ esac
     const clearFolder = [...widgets(row('Shared folder'))].find(w => w.tooltip_text === 'Stop sharing folder');
     clearFolder.emit('clicked');
     assert(!sharing().sharedFolder && !clearFolder.visible, 'Folder remained shared');
-    assert(row('Desktop hostname').text === 'lab.invalid', 'Profile address stayed stale');
-    row('Desktop hostname').text = 'draft.invalid';
+    assert(currentRow(window, 'Desktop hostname').text === 'lab.invalid', 'Profile address stayed stale');
+    currentRow(window, 'Desktop hostname').text = 'draft.invalid';
     assert(!profiles.sensitive, 'Profile change enabled during an address edit');
     await rejected('select', 'Default');
-    assert(row('Desktop hostname').text === 'draft.invalid', 'External switch lost pending edits');
-    button(row('Apply desktop address'), 'Revert').emit('clicked');
+    assert(currentRow(window, 'Desktop hostname').text === 'draft.invalid', 'External switch lost pending edits');
+    button(currentRow(window, 'Apply desktop address'), 'Revert').emit('clicked');
     assert(profiles.sensitive, 'Revert failed to enable profiles');
     await change('remove');
     await rejected('remove');
@@ -308,8 +332,8 @@ esac
     assert(size.value === 75 && size.sensitive, 'Window size did not update');
     external.set_uint('port', 3399);
     external.set_string('auth', 'entra');
-    assert(row('RDP port').value === 3399, 'Stale RDP port');
-    assert(row('Sign-in method').selected === 1 && row('Reuse Microsoft sign-in').visible, 'Stale sign-in method');
+    assert(currentRow(window, 'RDP port').value === 3399, 'Stale RDP port');
+    assert(currentRow(window, 'Sign-in method').selected === 1 && row('Reuse Microsoft sign-in').visible, 'Stale sign-in method');
 
     assert(!sharing().clipboardFiles && authDevices.selected === 3, 'Existing profile changed on switch');
     window.set_visible_page(page('Sharing'));
@@ -321,11 +345,12 @@ esac
     assert(row('Windows audio').selected === 1, 'External audio setting did not sync');
     window.set_visible_page(page('Home'));
     assert(row('Sharing on next connection').subtitle.includes('microphone'), 'Home does not show the sharing choices');
-    row('Desktop hostname').text = 'second.example.invalid';
+    currentRow(window, 'Desktop hostname').text = 'second.example.invalid';
     assert(!connect.sensitive, 'Connect RDP could launch the previous hostname');
     assert(button(window, 'Disconnect VPN').sensitive, 'Editing the address disabled Disconnect VPN');
-    button(row('Apply desktop address'), 'Save').emit('clicked');
-    await waitFor(() => connect.sensitive, 'Saving the address did not restore Connect RDP');
+    button(currentRow(window, 'Apply desktop address'), 'Save').emit('clicked');
+    await waitFor(() => connect.sensitive && settings.get_string('host') === 'second.example.invalid',
+        'Saving the address did not restore Connect RDP');
     connect.emit('clicked');
     await waitFor(() => launches.length > 0, 'No RDP request received');
     const monitor = window.get_display().get_monitors().get_item(0);
@@ -333,7 +358,7 @@ esac
         launches[0].windowSize.join() === windowSize(settings, monitor.get_geometry()).join(),
         'Connect RDP did not use the current display');
     assert(launches.length === 1 && launches[0].host === 'second.example.invalid' &&
-        launches[0].port === 3399 && launches[0].auth === 'entra' && launches[0].connectionName === 'Private label', 'Incorrect RDP target or settings');
+        launches[0].port === 3399 && launches[0].auth === 'entra' && launches[0].connectionName === 'Private label', `Incorrect RDP target or settings: ${JSON.stringify(launches[0])}`);
 
     assert(launches[0].microphone && !launches[0].camera && launches[0].printers &&
         launches[0].audioMode === 'redirect' && launches[0].clipboardDirection === 'remote' &&
@@ -440,6 +465,54 @@ esac
     await waitFor(() => button(status, 'Remove').sensitive, 'Missing status refresh after password save failure');
     assert(status.subtitle.includes('Synthetic save failure'), 'Password save error was hidden');
 
+    const oldMachineValues = {
+        'connection-name': new GLib.Variant('s', 'Office'),
+        profile: new GLib.Variant('s', shared),
+        host: new GLib.Variant('s', 'aw-62639'),
+        'desktop-ip': new GLib.Variant('s', '10.18.51.31'),
+        'address-saved': new GLib.Variant('b', true),
+        port: new GLib.Variant('u', 3389),
+        'rdp-user': new GLib.Variant('s', 'vladimirm'),
+        auth: new GLib.Variant('s', 'classic'),
+        'desktop-machine': new GLib.Variant('s', 'Remote Desktop 2'),
+        'desktop-machines': new GLib.Variant('a(sa{sv})', [
+            ['Remote Desktop', {
+                host: new GLib.Variant('s', 'aw-36152'),
+                'desktop-ip': new GLib.Variant('s', '10.18.51.29'),
+                'address-saved': new GLib.Variant('b', true),
+                port: new GLib.Variant('u', 3389),
+                'rdp-user': new GLib.Variant('s', 'vladimir.moushkov@ablera.com'),
+                auth: new GLib.Variant('s', 'entra'),
+            }],
+            ['Remote Desktop 2', {
+                host: new GLib.Variant('s', 'aw-62639'),
+                'desktop-ip': new GLib.Variant('s', '10.18.51.31'),
+                'address-saved': new GLib.Variant('b', true),
+                port: new GLib.Variant('u', 3389),
+                'rdp-user': new GLib.Variant('s', 'vladimirm'),
+                auth: new GLib.Variant('s', 'classic'),
+            }],
+        ]),
+        'saved-connections': new GLib.Variant('a(sa{sv})', []),
+    };
+    const oldMachineSettings = {
+        get_string: key => (oldMachineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_uint: key => (oldMachineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_int: key => (oldMachineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_boolean: key => (oldMachineValues[key] ?? settings.get_default_value(key)).unpack(),
+        get_value: key => oldMachineValues[key] ?? settings.get_default_value(key),
+        get_default_value: key => settings.get_default_value(key),
+    };
+    const oldMachines = machineInfos(oldMachineSettings);
+    assert(oldMachines.map(machine => machine.name).join() === 'aw-36152,aw-62639' &&
+        oldMachines.map(machine => machine.id).join() === 'Office · aw-36152,Office · aw-62639' &&
+        oldMachines[1].selected && !oldMachines[0].selected,
+        'Old desktop names were not derived from the hostnames or selected desktop was ignored');
+    const oldSelected = profileMachineConfig(oldMachineSettings, 'Office · aw-62639');
+    assert(oldSelected.connectionName === 'Office · aw-62639' && oldSelected.host === 'aw-62639' &&
+        oldSelected.auth === 'classic' && oldSelected.desktops.length === 2,
+        'Selected desktop configuration lost its fields or siblings');
+
     const rdpPage = page('Remote Desktop');
     window.set_visible_page(rdpPage);
     const addDesktop = button(window, 'Add desktop');
@@ -450,31 +523,86 @@ esac
         await waitFor(() => hostRows().length === count + 1, 'Desktop tab did not appear');
     }
     assert(!addDesktop.sensitive, 'More than four desktops accepted');
-    settings.set_string('desktop-machine', 'Remote Desktop 2');
-    await waitFor(() => settings.get_string('desktop-machine') === 'Remote Desktop 2',
+    settings.set_string('desktop-machine', 'New desktop');
+    await waitFor(() => settings.get_string('desktop-machine') === 'New desktop',
         'Desktop tab selection did not apply');
     const second = hostRows()[1];
-    const secondNames = [...widgets(rdpPage)].filter(widget =>
-        widget instanceof Adw.EntryRow && widget.title === 'Desktop name');
+    const secondUsers = [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.EntryRow && widget.title === 'Windows username');
+    secondUsers[1].text = 'windows-user';
     const secondSave = [...widgets(rdpPage)].filter(widget =>
         widget instanceof Adw.ActionRow && widget.title === 'Apply desktop address')[1];
-    secondNames[1].text = 'PC2';
     second.text = 'pc2.example.invalid';
     button(secondSave, 'Save').emit('clicked');
-    await waitFor(() => settings.get_string('desktop-machine') === 'PC2' &&
+    await waitFor(() => settings.get_string('desktop-machine') === 'pc2.example.invalid' &&
         settings.get_string('host') === 'pc2.example.invalid', 'Desktop tab did not save');
     const tabTargets = machineTargets(settings);
-    assert(tabTargets.some(machine => machine.name === 'Private label · PC2' &&
+    assert(tabTargets.some(machine => machine.name === 'Private label · pc2.example.invalid' &&
         machine.host === 'pc2.example.invalid' && machine.port === 3389), 'Machine routes missed the tab');
-    settings.set_string('desktop-machine', 'Remote Desktop');
+
+    const statusRows = () => [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.PreferencesRow && widget.title === 'Windows password in Keyring');
+    const passwordRows = () => [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.PreferencesRow && widget.title === 'Windows password');
+    await waitFor(() => statusRows()[1]?.subtitle.startsWith('No password saved'),
+        'Missing Windows password status');
+    passwordRows()[1].text = 'windows-secret';
+    const saveWindows = button(statusRows()[1], 'Save');
+    await waitFor(() => saveWindows.sensitive, 'Windows password save unavailable');
+    saveWindows.emit('clicked');
+    await waitFor(() => statusRows()[1].subtitle.startsWith('Saved for this desktop'),
+        'Windows password was not saved');
+    const [, passwordInput] = GLib.file_get_contents(`${helper}.stdin`);
+    assert(new TextDecoder().decode(passwordInput) === 'windows-secret',
+        'Windows password was not passed on stdin');
+    const [, calls] = GLib.file_get_contents(`${helper}.calls`);
+    const callLog = new TextDecoder().decode(calls);
+    assert(callLog.includes('rdp-password') && callLog.includes('--desktop pc2.example.invalid') &&
+        callLog.includes('--user=windows-user') && !callLog.includes('windows-secret'),
+        'Windows password lookup used the wrong desktop identity or exposed the secret');
+    button(statusRows()[1], 'Remove').emit('clicked');
+    await waitFor(() => statusRows()[1].subtitle.startsWith('No password saved'),
+        'Windows password was not removed');
+    const authRows = () => [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.ComboRow && widget.title === 'Sign-in method');
+    authRows()[1].selected = 1;
+    await waitFor(() => !passwordRows()[1].visible && !statusRows()[1].visible,
+        'Entra desktop kept the Windows password field');
+    authRows()[1].selected = 0;
+    await waitFor(() => passwordRows()[1].visible && statusRows()[1].visible,
+        'Classic desktop lost the Windows password field');
+
+    settings.set_string('desktop-machine', 'second.example.invalid');
     await waitFor(() => hostRows()[0].text === 'second.example.invalid', 'Tab switch lost the address');
     [...widgets(rdpPage)].filter(widget => widget instanceof Gtk.Button &&
         widget.label === 'Remove desktop')[1].emit('clicked');
     await waitFor(() => hostRows().length === 3, 'Desktop tab did not close');
-    assert(addDesktop.sensitive && settings.get_string('desktop-machine') !== 'PC2',
+    assert(addDesktop.sensitive && settings.get_string('desktop-machine') !== 'pc2.example.invalid',
         `Desktop removal left the list inconsistent: ${addDesktop.sensitive} ${settings.get_string('desktop-machine')}`);
-    assert(machineTargets(settings).every(machine => !machine.name.includes('PC2')),
+    assert(machineTargets(settings).every(machine => !machine.name.includes('pc2.example.invalid')),
         'Removed desktop stayed in the machine routes');
+
+    const migratedMachine = (host, ip, user, auth) => ({
+        host: new GLib.Variant('s', host),
+        'desktop-ip': new GLib.Variant('s', ip),
+        'address-saved': new GLib.Variant('b', true),
+        port: new GLib.Variant('u', 3389),
+        'rdp-user': new GLib.Variant('s', user),
+        auth: new GLib.Variant('s', auth),
+    });
+    const migration = new Gio.Settings({settings_schema: settings.settings_schema, backend: settings.backend});
+    migration.delay();
+    migration.set_value('desktop-machines', new GLib.Variant('a(sa{sv})', [
+        ['Remote Desktop', migratedMachine('aw-alpha', '10.18.51.20', 'alpha-user', 'entra')],
+        ['Remote Desktop 2', migratedMachine('aw-beta', '10.18.51.21', 'beta-user', 'classic')],
+    ]));
+    migration.set_string('desktop-machine', 'Remote Desktop 2');
+    migration.apply();
+    await waitFor(() => settings.get_string('desktop-machine') === 'aw-beta' &&
+        settings.get_value('desktop-machines').deepUnpack().map(entry => entry[0]).join() ===
+            'aw-alpha,aw-beta', 'Old desktop names were not migrated from the hostnames');
+    assert(machineTargets(settings).some(machine => machine.name === 'Private label · aw-beta' &&
+        machine.host === 'aw-beta') && hostRows().length === 2, 'Migrated desktops lost a tab or route');
 }
 
 Adw.init();
@@ -491,7 +619,7 @@ try {
     window.close();
     Gio.bus_unown_name(owner);
     service.unexport();
-    for (const file of [helper, profile, `${helper}.lookups`, `${directory}/gschemas.compiled`])
+    for (const file of [helper, profile, `${helper}.lookups`, `${helper}.rdp-lookups`, `${helper}.calls`, `${helper}.stdin`, `${helper}.rdp-saved`, `${directory}/gschemas.compiled`])
         GLib.unlink(file);
     GLib.rmdir(directory);
 }

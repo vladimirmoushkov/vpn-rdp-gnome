@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.11.1
+Version:        0.11.2
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,6 +53,13 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
+* Fri Jan 01 2027 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.11.2-1
+- Store per-desktop Windows passwords in GNOME Keyring and pass them to classic FreeRDP over standard input.
+- Keep Microsoft Entra desktops free of Windows password prompts.
+- Derive desktop labels from hostnames or VPN addresses, migrate old names and keep the selected desktop in sync.
+- Show every desktop in the top-bar Connect VPN submenu with its state, and add Connect VPN + RDP (all).
+- Reconcile live machine identifiers and harden certificate review probes.
+
 * Fri Jan 01 2027 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.11.1-1
 - Accept renewed Entra device certificates for the approved device identity and issuer.
 - Enter full screen on the desktop workspace when maximizing the desktop window.
