@@ -6,8 +6,9 @@ import Pango from 'gi://Pango';
 import {addSharingPage} from './sharing-page.js';
 import {showChecks} from './diagnostics.js';
 import {changeProfile, draftGuard, profileNameIssue, profileNames} from './profiles.js';
-import {configFrom, connectionIssue, desktopAddress, desktopConfigFrom, desktopMonitor, request,
-    sessionView, sharingSummary, shellName, showDesktop, watchSession} from './connection.js';
+import {closeDesktopById, configFrom, connectionIssue, desktopAddress, desktopConfigFrom,
+    desktopMonitor, request, sessionView, sharingSummary, shellName, showDesktopById,
+    watchSession} from './connection.js';
 
 const hostsHelper = '/usr/lib/vpn-rdp-gnome/hosts-helper';
 
@@ -258,7 +259,7 @@ function profileGroup(page, settings, window, cancel) {
             const original = selected;
             const deleting = action === 'remove';
             const instruction = action === 'duplicate' ?
-                'Choose a unique name. Desktop preview and clipboard, folder and device sharing will start off.' :
+                'Choose a unique name. Clipboard, folder and device sharing will start off.' :
                 'Choose a unique name for this connection.';
             const dialog = new Adw.AlertDialog({heading: deleting ? 'Remove this profile?' : label,
                 body: deleting ? 'Only the saved settings for “' + original +
@@ -428,7 +429,7 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
             subnetPending ? 'Apply or revert the VPN subnet first.' :
             credentials.some(check => check()) ? 'Save or clear the pending VPN credentials first.' : '';
         guard(Boolean(drafts));
-        blockProfiles(state.vpn !== 'off' ? 'Switch profiles while disconnected.' : drafts);
+        blockProfiles(drafts);
         const pending = addressPending || (subnetPending && !connected);
         title.label = target || 'VPN Remote Desktop';
         const auth = config.auth === 'entra' ? 'Microsoft Entra' : 'Classic Windows';
@@ -498,7 +499,13 @@ function connectionGroup(page, vpnPage, desktopPage, settings, window, credentia
 
     async function run(method, params) {
         try {
-            if (method === 'ShowDesktop') return await showDesktop(cancel);
+            if (method === 'ShowDesktop')
+                return await showDesktopById(settings.get_string('connection-name'), cancel);
+            if (method === 'CloseDesktop') {
+                await closeDesktopById(settings.get_string('connection-name'), cancel);
+                await refresh();
+                return;
+            }
             if (['Connect', 'ConnectAndOpenDesktop', 'OpenDesktopWithSettings'].includes(method)) {
                 const profile = settings.get_string('connection-name');
                 const monitor = await desktopMonitor(window.get_display(), shellAvailable, cancel);
@@ -806,7 +813,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const controls = new Adw.PreferencesGroup({title: 'Display'});
     desktop.add(controls);
     const fullscreen = toggle(controls, settings, 'fullscreen', 'Open in full screen',
-        'Ctrl+Shift+F switches modes and remembers your choice. Maximize keeps the desktop windowed.');
+        'Ctrl+Shift+F switches modes and remembers your choice. Maximize and double-click also open full screen.');
     const multimon = toggle(controls, settings, 'multimon', 'Use multiple monitors',
         'Use all monitors in full screen. Your single-monitor settings are kept.');
     const size = Adw.SpinRow.new_with_range(50, 90, 5);
@@ -825,7 +832,7 @@ export function buildPreferences(window, settings, binary = '/usr/bin/vpn-rdp-gn
     const appearance = new Adw.PreferencesGroup({title: 'Window effects'});
     desktop.add(appearance);
     toggle(appearance, settings, 'desktop-preview', 'Preview desktop in the top bar',
-        'Show this profile’s desktop while the menu is open after Windows sign-in. Select the preview to restore the window.');
+        'Show this profile’s desktop while the menu is open after Windows sign-in. On by default. Select the preview to restore the window.');
     toggle(appearance, settings, 'window-glow', 'Glow around windowed Remote Desktop');
     toggle(appearance, settings, 'fullscreen-glow', 'Glow inside the full-screen edges');
     toggle(appearance, settings, 'fullscreen-controls', 'Show full-screen controls',

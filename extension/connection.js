@@ -121,7 +121,55 @@ export function configFrom(settings, monitor = shellMonitor()) {
         totpMode: settings.get_string('totp-mode'),
         recoverVpn: settings.get_boolean('recover-vpn'),
         resumeVpn: settings.get_boolean('resume-vpn'),
+        machines: machineTargets(settings),
     };
+}
+
+function profileSettingsView(settings, name) {
+    const current = settings.get_string('connection-name');
+    if (name === current) return settings;
+    const saved = new Map(settings.get_value('saved-connections').deepUnpack()).get(name);
+    if (!saved) return null;
+    const lookup = key => saved[key] ?? settings.get_default_value(key);
+    return {
+        get_string: key => key === 'connection-name' ? name : lookup(key).unpack(),
+        get_uint: key => lookup(key).unpack(),
+        get_int: key => lookup(key).unpack(),
+        get_boolean: key => lookup(key).unpack(),
+    };
+}
+
+// Profiles using the same OpenVPN file share one tunnel and can run together.
+export function profileViews(settings) {
+    const selected = settings.get_string('connection-name');
+    const vpn = settings.get_string('profile');
+    const saved = settings.get_value('saved-connections').deepUnpack();
+    const names = [selected, ...saved.map(([name]) => name).filter(name => name !== selected)]
+        .sort((a, b) => a.localeCompare(b));
+    const views = [];
+    for (const name of names) {
+        const view = profileSettingsView(settings, name);
+        if (!view) continue;
+        if (name === selected || (vpn && view.get_string('profile') === vpn))
+            views.push({name, selected: name === selected, settings: view});
+    }
+    if (!views.some(view => view.selected)) {
+        const view = profileSettingsView(settings, selected);
+        if (view) views.unshift({name: selected, selected: true, settings: view});
+    }
+    return views;
+}
+
+export function machineTargets(settings) {
+    return profileViews(settings).map(({name, settings: view}) => {
+        const {host, ip} = desktopAddress(view);
+        return {name, host, desktopIp: ip || null, port: view.get_uint('port')};
+    }).filter(machine => machine.host || machine.desktopIp);
+}
+
+export function profileDesktopConfig(settings, name) {
+    const view = profileViews(settings).find(machine => machine.name === name)?.settings;
+    return view ? desktopConfigFrom(view) : null;
 }
 
 export function connectionIssue(method, config) {
@@ -174,15 +222,17 @@ export const shellName = name + '.Shell';
 
 // Only the Shell extension can activate a Wayland window across workspaces.
 // The caller cannot select an arbitrary PID or cause a new RDP sign-in.
-export function exportDesktopControl(show) {
+export function exportDesktopControl(show, showById = show) {
     const object = Gio.DBusExportedObject.wrapJSObject(`
         <node><interface name="${shellName}">
             <method name="ShowDesktop"><arg type="b" direction="out"/></method>
+            <method name="ShowDesktopById"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
             <method name="GetPrimaryMonitor">
                 <arg type="u" direction="out"/><arg type="u" direction="out"/><arg type="d" direction="out"/>
             </method>
         </interface></node>`, {
         ShowDesktop: show,
+        ShowDesktopById: showById,
         GetPrimaryMonitor() {
             const monitor = shellMonitor();
             return monitor ? [monitor.width, monitor.height, monitor.scale] : [0, 0, 0];
@@ -202,10 +252,36 @@ export async function showDesktop(cancel) {
     if (!shown) throw new Error('The desktop window is not available yet.');
 }
 
+export async function showDesktopById(machineId, cancel) {
+    try {
+        const [shown] = await call(shellName, 'ShowDesktopById', new GLib.Variant('(s)', [machineId]), cancel);
+        if (!shown) throw new Error('The desktop window is not available yet.');
+    } catch (error) {
+        if (!error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD)) throw error;
+        await showDesktop(cancel);
+    }
+}
+
+export async function closeDesktopById(machineId, cancel) {
+    try {
+        await request('CloseDesktopById', cancel, new GLib.Variant('(s)', [machineId]));
+    } catch (error) {
+        if (!error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD)) throw error;
+        await request('CloseDesktop', cancel);
+    }
+}
+
 export async function readSession(cancel) {
     try {
         const [vpn, rdp, message, error, pid, seconds, target] = await request('GetSessionInfo', cancel);
-        return {vpn, rdp, message, error, pid, seconds, target};
+        const state = {vpn, rdp, message, error, pid, seconds, target};
+        try {
+            const [json] = await request('GetDesktops', cancel);
+            state.desktops = JSON.parse(json);
+        } catch (error) {
+            if (!error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD)) throw error;
+        }
+        return state;
     } catch (error) {
         // The previous service can still be running immediately after an upgrade.
         if (!error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD)) throw error;
@@ -256,7 +332,22 @@ export function watchSession(cancel, update) {
 }
 
 export function sessionView(state, config) {
-    const {vpn, rdp, seconds} = state;
+    const {vpn, seconds} = state;
+    let {rdp, message, error, pid, target: liveTarget} = state;
+    if (state.desktops !== undefined) {
+        const entry = state.desktops[config.connectionName];
+        if (entry) {
+            ({state: rdp, message, error, pid} = entry);
+            liveTarget = entry.target || liveTarget;
+        } else {
+            rdp = state.vpn === 'connected' ? 'closed' : (state.rdp ?? 'closed');
+            pid = 0;
+            liveTarget = '';
+            const empty = Object.keys(state.desktops).length === 0;
+            message = empty && state.error ? state.message : '';
+            error = empty ? state.error : false;
+        }
+    }
     const active = rdp === 'open' || rdp === 'signed-in';
     const connected = vpn === 'connected';
     const opening = rdp === 'opening';
@@ -274,13 +365,13 @@ export function sessionView(state, config) {
     const rdpText = {closed: 'Disconnected', opening: 'Signing in…', open: 'Connected',
         'signed-in': 'Signed in'}[rdp] ?? 'Unavailable';
     const saved = desktopLabel(config);
-    const target = active || opening ? state.target || 'Remote Desktop' : saved;
+    const target = active || opening ? liveTarget || 'Remote Desktop' : saved;
     const connectLabel = connected ? 'Connect RDP' : 'Connect VPN + RDP';
     const disconnectLabel = vpn === 'recovering' ? 'Cancel recovery' : busy ? 'Cancel VPN' : 'Disconnect VPN';
     const closeLabel = opening ? 'Cancel RDP sign-in' : 'Disconnect RDP';
     const routine = ['VPN disconnected', 'VPN connected', 'Remote Desktop connected',
         'Remote Desktop signed in', 'VPN connected. Choose Connect RDP when the Windows PC is available.'];
-    const detail = routine.includes(state.message) && !state.error ? '' : state.message || '';
+    const detail = routine.includes(message) && !error ? '' : message || '';
     return {active, connected, opening, busy, canLaunch, method, vpnText, rdpText, detail,
-        saved, target, connectLabel, disconnectLabel, closeLabel};
+        saved, target, pid, connectLabel, disconnectLabel, closeLabel};
 }

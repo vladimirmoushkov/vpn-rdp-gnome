@@ -40,7 +40,7 @@
     <key name="camera" type="b"><default>false</default></key>
     <key name="printers" type="b"><default>false</default></key>
     <key name="shared-folder" type="s"><default>''</default></key>
-    <key name="desktop-preview" type="b"><default>false</default></key>
+    <key name="desktop-preview" type="b"><default>true</default></key>
     <key name="window-glow" type="b"><default>true</default></key>
     <key name="fullscreen-glow" type="b"><default>true</default></key>
     <key name="fullscreen-controls" type="b"><default>true</default></key>

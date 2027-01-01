@@ -38,7 +38,7 @@ function hasDrafts(cancel) {
 // profiles have snapshots. Glow, full-screen controls and keyboard shortcuts are global.
 const optInKeys = [
     'clipboard', 'security-keys', 'clipboard-mode', 'clipboard-files', 'auth-devices',
-    'microphone', 'camera', 'printers', 'shared-folder', 'desktop-preview',
+    'microphone', 'camera', 'printers', 'shared-folder',
 ];
 const keys = [
     'profile', 'routes', 'vpn-subnet', 'vpn-user', 'use-keyring', 'totp-mode',
@@ -74,7 +74,15 @@ export async function changeProfile(settings, action, name, cancel, canChange = 
         throw new Error('Save or revert pending edits in Preferences before switching profiles.');
     const {vpn} = await readSession(cancel);
     if (cancel.is_cancelled()) return;
-    if (vpn !== 'off') throw new Error('Disconnect the VPN before switching profiles.');
+    if (vpn !== 'off') {
+        const target = action === 'select' ? inactive(settings).get(name) : null;
+        const currentVpn = settings.get_string('profile');
+        const targetVpn = target?.profile?.unpack?.();
+        if (action !== 'select' || !currentVpn || targetVpn !== currentVpn)
+            throw new Error(currentVpn && targetVpn === currentVpn ?
+                'Disconnect the VPN before changing profiles.' :
+                'Disconnect the VPN before switching to a profile on another VPN.');
+    }
     if (current !== settings.get_string('connection-name') || !canChange())
         throw new Error('Settings changed. Review your edits and try again.');
 

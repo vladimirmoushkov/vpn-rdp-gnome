@@ -26,6 +26,41 @@ def issue_certificate(directory, host, serial, *, key_name='original.key', san=N
     )
 
 
+def create_authority(directory, name):
+    key = directory / f'{name}.key'
+    cert = directory / f'{name}.pem'
+    subprocess.check_output(
+        ['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+         '-keyout', key, '-out', cert, '-days', '2', '-subj', f'/CN={name}',
+         '-addext', 'basicConstraints=critical,CA:TRUE'],
+        stderr=subprocess.DEVNULL, timeout=8,
+    )
+    return key, cert
+
+
+def issue_signed_certificate(directory, authority, serial, *, key_name, subject, host,
+                             eku=True):
+    key = directory / key_name
+    csr = directory / f'{key_name}.csr'
+    extensions = directory / f'{key_name}.cnf'
+    extensions.write_text(
+        f'subjectAltName=DNS:{host}\n'
+        + ('extendedKeyUsage=serverAuth\n' if eku else '')
+        + 'basicConstraints=CA:FALSE\n'
+    )
+    csr_args = ['-key', key] if key.exists() else ['-newkey', 'rsa:2048', '-nodes', '-keyout', key]
+    subprocess.check_output(
+        ['/usr/bin/openssl', 'req', '-new', '-subj', subject, '-out', csr, *csr_args],
+        stderr=subprocess.DEVNULL, timeout=8,
+    )
+    ca_key, ca_cert = authority
+    return subprocess.check_output(
+        ['/usr/bin/openssl', 'x509', '-req', '-in', csr, '-CA', ca_cert, '-CAkey', ca_key,
+         '-set_serial', str(serial), '-days', '1', '-extfile', extensions],
+        stderr=subprocess.DEVNULL, timeout=8,
+    )
+
+
 class CertificateRenewalTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -47,10 +82,11 @@ class CertificateRenewalTest(unittest.TestCase):
         self.assertEqual(self.saved.read_bytes(), renewal)
         self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
 
-    def test_requires_review_for_a_different_key_even_when_names_match(self):
-        different_key = issue_certificate(self.directory, HOST, 2, key_name='another.key')
-        self.assertFalse(self.renew(different_key))
-        self.assertEqual(self.saved.read_bytes(), self.original)
+    def test_remembers_a_daily_reissue_with_a_new_key_for_the_same_identity(self):
+        renewal = issue_certificate(self.directory, HOST, 2, key_name='daily.key')
+        self.assertNotEqual(renewal, self.original)
+        self.assertTrue(self.renew(renewal))
+        self.assertEqual(self.saved.read_bytes(), renewal)
 
     def test_keeps_the_approved_certificate_if_the_observed_fingerprint_changes(self):
         renewal = issue_certificate(self.directory, HOST, 3)
@@ -63,6 +99,57 @@ class CertificateRenewalTest(unittest.TestCase):
                                     subject='/CN=another.example.invalid')
         self.assertFalse(self.renew(renewal))
         self.assertEqual(self.saved.read_bytes(), self.original)
+
+    def test_device_renewal_accepts_a_new_key_for_the_same_device_and_issuer(self):
+        authority = create_authority(self.directory, 'p2p-2026')
+        subject = '/CN=device-id/DC=tenant-id'
+        first = issue_signed_certificate(self.directory, authority, 1, key_name='first.key',
+                                         subject=subject, host=HOST)
+        self.saved.write_bytes(first)
+        renewal = issue_signed_certificate(self.directory, authority, 2, key_name='second.key',
+                                           subject=subject, host=HOST)
+        der = ssl.PEM_cert_to_DER_cert(renewal.decode('ascii'))
+        self.assertTrue(remember_renewal(self.saved, first, HOST, der,
+                                         hashlib.sha256(der).hexdigest()))
+        self.assertEqual(self.saved.read_bytes(), renewal)
+
+    def test_device_renewal_rejects_a_different_device_id(self):
+        authority = create_authority(self.directory, 'p2p-2026')
+        first = issue_signed_certificate(self.directory, authority, 1, key_name='first.key',
+                                         subject='/CN=device-id/DC=tenant-id', host=HOST)
+        self.saved.write_bytes(first)
+        renewal = issue_signed_certificate(self.directory, authority, 2, key_name='second.key',
+                                           subject='/CN=other-device/DC=tenant-id', host=HOST)
+        der = ssl.PEM_cert_to_DER_cert(renewal.decode('ascii'))
+        self.assertFalse(remember_renewal(self.saved, first, HOST, der,
+                                          hashlib.sha256(der).hexdigest()))
+        self.assertEqual(self.saved.read_bytes(), first)
+
+    def test_device_renewal_rejects_a_different_directory(self):
+        authority = create_authority(self.directory, 'p2p-2026')
+        first = issue_signed_certificate(self.directory, authority, 1, key_name='first.key',
+                                         subject='/CN=device-id/DC=tenant-id', host=HOST)
+        self.saved.write_bytes(first)
+        renewal = issue_signed_certificate(self.directory, authority, 2, key_name='second.key',
+                                           subject='/CN=device-id/DC=other-tenant', host=HOST)
+        der = ssl.PEM_cert_to_DER_cert(renewal.decode('ascii'))
+        self.assertFalse(remember_renewal(self.saved, first, HOST, der,
+                                          hashlib.sha256(der).hexdigest()))
+        self.assertEqual(self.saved.read_bytes(), first)
+
+    def test_device_renewal_rejects_a_different_issuer(self):
+        first_authority = create_authority(self.directory, 'p2p-2026')
+        other_authority = create_authority(self.directory, 'p2p-other')
+        subject = '/CN=device-id/DC=tenant-id'
+        first = issue_signed_certificate(self.directory, first_authority, 1, key_name='first.key',
+                                         subject=subject, host=HOST)
+        self.saved.write_bytes(first)
+        renewal = issue_signed_certificate(self.directory, other_authority, 2,
+                                           key_name='second.key', subject=subject, host=HOST)
+        der = ssl.PEM_cert_to_DER_cert(renewal.decode('ascii'))
+        self.assertFalse(remember_renewal(self.saved, first, HOST, der,
+                                          hashlib.sha256(der).hexdigest()))
+        self.assertEqual(self.saved.read_bytes(), first)
 
     def test_rejects_a_reissue_for_a_different_hostname_even_with_the_same_key(self):
         renewal = issue_certificate(self.directory, HOST, 2, san='different.example.invalid')
