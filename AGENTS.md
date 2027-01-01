@@ -18,7 +18,7 @@ The selected connection uses the original GSettings keys. `extension/profiles.js
 - Keep certificate verification enabled and preserve the distinction between the RDP hostname used for identity and the IP used for routing. Keep credentials and complete OAuth callback URLs out of arguments and logs.
 - Keep per-profile sharing opt-in. Match `sharingFrom()` to `src/sharing.rs` and keep redirection out of certificate probes. Use temporary folders in tests.
 - Keep desktop preview on by default per profile. Mirror only tracked signed-in windows in the open Shell menu. Never store frames or send them over D-Bus.
-- Machines are the profiles that share the active `.ovpn` file. Route only their configured destinations, cap concurrent desktops at four, and key every desktop by its profile name.
+- Machines are the desktop tabs of each profile (`desktop-machines`, `desktop-machine`), keyed by profile and tab name. Route only their configured destinations, cap concurrent desktops at four, and mirror the selected tab into the original GSettings keys.
 - Title-bar Maximize enters full screen on the desktop workspace. Pass logical window dimensions and scale separately. Register only the extension's two shortcuts. Leave display brightness with GNOME and let the focused RDP client receive other shortcuts.
 - Require a user action for a new RDP sign-in. Closing RDP leaves the VPN up, and VPN recovery or wake can preserve a surviving session on the same tunnel.
 - Use synthetic fixtures for profiles and credentials. Live tunnel, GNOME window, and sign-in checks require a configured test session. Use a temporary staging root for package checks.

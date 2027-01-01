@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           vpn-rdp-gnome
-Version:        0.11.0
+Version:        0.11.1
 Release:        1%{?dist}
 Summary:        GNOME OpenVPN split tunnel and FreeRDP launcher
 License:        LicenseRef-Unspecified AND Apache-2.0
@@ -53,12 +53,13 @@ desktop-file-validate packaging/*.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/io.github.vladimirmoushkov.VpnRdpGnome.Autostart.desktop
 
 %changelog
-* Thu Dec 31 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.11.0-1
+* Fri Jan 01 2027 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.11.1-1
 - Accept renewed Entra device certificates for the approved device identity and issuer.
 - Enter full screen on the desktop workspace when maximizing the desktop window.
 - Show the fingerprint dialog in a normal window without a dark border.
 - Enable desktop preview in the top-bar menu by default for each profile.
-- Run up to four Windows desktops on one VPN tunnel from profiles using the same OpenVPN file.
+- Keep up to four Windows desktops per profile as tabs on the Remote Desktop tab.
+- Route every configured desktop in the machine group and cap four concurrent sessions.
 - Show a live preview for every signed-in desktop in the top-bar menu and focus the selected window.
 
 * Mon Dec 28 2026 VPN RDP GNOME <vladimirmoushkov@users.noreply.github.com> - 0.10.1-1

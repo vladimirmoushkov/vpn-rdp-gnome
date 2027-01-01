@@ -439,6 +439,42 @@ esac
     save.emit('clicked');
     await waitFor(() => button(status, 'Remove').sensitive, 'Missing status refresh after password save failure');
     assert(status.subtitle.includes('Synthetic save failure'), 'Password save error was hidden');
+
+    const rdpPage = page('Remote Desktop');
+    window.set_visible_page(rdpPage);
+    const addDesktop = button(window, 'Add desktop');
+    const hostRows = () => [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.EntryRow && widget.title === 'Desktop hostname');
+    for (let count = 1; count < 4; count++) {
+        addDesktop.emit('clicked');
+        await waitFor(() => hostRows().length === count + 1, 'Desktop tab did not appear');
+    }
+    assert(!addDesktop.sensitive, 'More than four desktops accepted');
+    settings.set_string('desktop-machine', 'Remote Desktop 2');
+    await waitFor(() => settings.get_string('desktop-machine') === 'Remote Desktop 2',
+        'Desktop tab selection did not apply');
+    const second = hostRows()[1];
+    const secondNames = [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.EntryRow && widget.title === 'Desktop name');
+    const secondSave = [...widgets(rdpPage)].filter(widget =>
+        widget instanceof Adw.ActionRow && widget.title === 'Apply desktop address')[1];
+    secondNames[1].text = 'PC2';
+    second.text = 'pc2.example.invalid';
+    button(secondSave, 'Save').emit('clicked');
+    await waitFor(() => settings.get_string('desktop-machine') === 'PC2' &&
+        settings.get_string('host') === 'pc2.example.invalid', 'Desktop tab did not save');
+    const tabTargets = machineTargets(settings);
+    assert(tabTargets.some(machine => machine.name === 'Private label · PC2' &&
+        machine.host === 'pc2.example.invalid' && machine.port === 3389), 'Machine routes missed the tab');
+    settings.set_string('desktop-machine', 'Remote Desktop');
+    await waitFor(() => hostRows()[0].text === 'second.example.invalid', 'Tab switch lost the address');
+    [...widgets(rdpPage)].filter(widget => widget instanceof Gtk.Button &&
+        widget.label === 'Remove desktop')[1].emit('clicked');
+    await waitFor(() => hostRows().length === 3, 'Desktop tab did not close');
+    assert(addDesktop.sensitive && settings.get_string('desktop-machine') !== 'PC2',
+        `Desktop removal left the list inconsistent: ${addDesktop.sensitive} ${settings.get_string('desktop-machine')}`);
+    assert(machineTargets(settings).every(machine => !machine.name.includes('PC2')),
+        'Removed desktop stayed in the machine routes');
 }
 
 Adw.init();

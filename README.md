@@ -9,23 +9,23 @@ Download the x86-64 package for your distribution from [GitHub Releases](https:/
 Verify the package's signed GitHub build attestation before installing. Replace the filename with the package you downloaded. [GitHub artifact attestation verification](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
 
 ```sh
-gh attestation verify ./vpn-rdp-gnome-0.11.0-1-x86_64.pkg.tar.zst \
+gh attestation verify ./vpn-rdp-gnome-0.11.1-1-x86_64.pkg.tar.zst \
   --repo vladimirmoushkov/vpn-rdp-gnome \
   --signer-workflow vladimirmoushkov/vpn-rdp-gnome/.github/workflows/release-packages.yml \
-  --source-ref refs/tags/v0.11.0
+  --source-ref refs/tags/v0.11.1
 ```
 
 Use the tag corresponding to the package version. If you download a separate Sigstore bundle, add `--bundle ./arch.sigstore.jsonl` or the corresponding Fedora or Ubuntu filename.
 
 ```sh
 # CachyOS or Arch Linux with GNOME 51
-sudo pacman -U ./vpn-rdp-gnome-0.11.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vpn-rdp-gnome-0.11.1-1-x86_64.pkg.tar.zst
 
 # Fedora Workstation 45
-sudo dnf install ./vpn-rdp-gnome-0.11.0-1.fc45.x86_64.rpm
+sudo dnf install ./vpn-rdp-gnome-0.11.1-1.fc45.x86_64.rpm
 
 # Ubuntu Desktop 26.10 with a compatible FreeRDP SDL package installed
-sudo apt install ./vpn-rdp-gnome_0.11.0.ubuntu26.10_amd64.deb
+sudo apt install ./vpn-rdp-gnome_0.11.1.ubuntu26.10_amd64.deb
 ```
 
 Ubuntu needs a separately installed FreeRDP SDL package that meets the minimum when its archive version is older.
@@ -68,7 +68,7 @@ New profiles start with sharing off. Duplicate profiles retain audio playback pr
 
 ### Multiple machines
 
-Create one profile per Windows PC and choose the same OpenVPN file for all of them. Connecting the VPN routes every configured desktop IP in that machine group, not only the selected profile. After the VPN is up, the top-bar menu lists the other machines with **Connect RDP · machine**. Up to four desktops can stay open at once; **Disconnect RDP** closes the selected machine while the VPN keeps all other sessions running. Profiles on a different OpenVPN file still require a VPN reconnect before switching.
+Each **Remote Desktop** tab is one Windows PC. Choose **Add desktop** to add up to four tabs; every tab keeps its own name, hostname/IP address, RDP port, Windows username and sign-in method. Use **Apply desktop address** to save a tab's address. Connecting the VPN routes every configured desktop in the machine group — all tabs of profiles that use the same OpenVPN file. After the VPN is up, the top-bar menu lists the other desktops with **Connect RDP · name**. Up to four desktops can stay open at once; **Disconnect RDP** closes the selected desktop while the VPN keeps all other sessions running. Profiles on a different OpenVPN file still require a VPN reconnect before switching.
 
 ### Desktop preview
 
